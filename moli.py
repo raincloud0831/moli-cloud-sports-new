@@ -9,14 +9,17 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
-from PyQt6.QtCore import QFile, QIODevice, QUrl, QObject, QRunnable, QThreadPool, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import (QFile, QIODevice, QUrl, QObject, QRunnable, QThreadPool, QTimer,
+                          pyqtSignal, pyqtSlot)
 from PyQt6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PyQt6.QtWebChannel import QWebChannel
 from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import QApplication
+import services
 
 from bridge import Bridge
 
@@ -77,10 +80,12 @@ class Api(QObject):
     open_path_requested = pyqtSignal(str)
     copy_text_requested = pyqtSignal(str)
 
-    def __init__(self, page: QWebEnginePage, bridge: Bridge):
+    def __init__(self, page: QWebEnginePage, bridge: Bridge, pool: QThreadPool | None = None):
         super().__init__()
         self._page = page
         self._bridge = bridge
+        # 桥接调用专用线程池：不跟 Qt 内部任务抢 globalInstance()
+        self._pool = pool
         self.js_ready.connect(self._run_js)  # 跨线程 → 自动排队到 GUI 线程
         self.open_url_requested.connect(self._open_url)
         self.open_path_requested.connect(self._open_path)
@@ -92,7 +97,12 @@ class Api(QObject):
             payload = json.loads(payload_json) if payload_json else None
         except Exception:
             payload = None
-        QThreadPool.globalInstance().start(_Task(self, name, call_id, payload))
+        pool = self._pool or QThreadPool.globalInstance()
+        if pool.activeThreadCount() >= pool.maxThreadCount():
+            # 池子满了就把排队情况记下来，卡顿时能对上号
+            services.logger.warning("[bridge] 线程池已满（%d），调用 %s 排队中",
+                                    pool.activeThreadCount(), name)
+        pool.start(_Task(self, name, call_id, payload))
 
     @pyqtSlot(str)
     def open_url(self, url: str):
@@ -144,15 +154,38 @@ def main() -> None:
 
     # 每个 JS 调用占一个线程池线程。默认上限只有 CPU 核数（4~8），
     # 几个慢网络请求就能把池子占满，之后连"打开日志"这种本地调用也要排队，
-    # 界面上表现成"点按钮没反应、过几秒才出来"。这里放宽，让短调用不用等长调用。
-    pool = QThreadPool.globalInstance()
-    pool.setMaxThreadCount(max(16, (os.cpu_count() or 4) * 2))
+    # 界面上表现成"点按钮没反应、过几秒才出来"。
+    # 这里不再用 globalInstance()：那个池子 Qt 自己也在用（图标、图片解码等），
+    # 被我们的慢请求占满之后连 Qt 内部任务都得排队，卡顿会放大。
+    # 单独开一个池，只跑桥接调用。
+    bridge_pool = QThreadPool()
+    bridge_pool.setMaxThreadCount(max(12, (os.cpu_count() or 4) * 2))
 
     data_dir = ROOT / "data"
     data_dir.mkdir(exist_ok=True)
     profile = QWebEngineProfile("moli", app)
     profile.setPersistentStoragePath(str(data_dir / "storage"))
     profile.setCachePath(str(data_dir / "cache"))
+
+    # 卡顿看门狗：这个定时器本来每 400ms 跳一次，如果某次隔了 1.5 秒才跳，
+    # 说明 GUI 线程被堵了那么久。留一条日志，下次再"卡死"能知道堵了几秒、
+    # 发生在哪个时刻（不用再靠猜）。
+    _beat = {"last": time.monotonic()}
+
+    def _beat_tick() -> None:
+        now = time.monotonic()
+        lag = now - _beat["last"]
+        _beat["last"] = now
+        if lag > 1.5:
+            services.logger.warning("[ui] 界面线程卡顿 %.1f 秒（主循环被阻塞）", lag)
+            if lag > 8.0:
+                services.logger.warning(
+                    "[ui] 卡顿超过 8 秒：线程池忙 %d 个，建议把 logs/app.log 发给开发者",
+                    bridge_pool.activeThreadCount())
+
+    heartbeat = QTimer()
+    heartbeat.timeout.connect(_beat_tick)
+    heartbeat.start(400)
 
     bridge = Bridge()
     view = QWebEngineView()
@@ -165,7 +198,7 @@ def main() -> None:
     settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
 
     channel = QWebChannel()
-    api = Api(page, bridge)  # registerObject 不保活 Python 对象，必须持有引用
+    api = Api(page, bridge, bridge_pool)  # registerObject 不保活 Python 对象，必须持有引用
     channel.registerObject("api", api)
     page.setWebChannel(channel)
 

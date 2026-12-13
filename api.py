@@ -14,6 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 import services
 from services import AppError
+
+_log = services.logger   # 跟业务层共用同一个 app.log
 import track_gen
 import track_tags
 
@@ -291,6 +293,19 @@ async def track_query(school_code: str, ra_name: str = "", file: str = "") -> di
         return {"found": False, "files": [], "count": 0, "selected": [],
                 "message": "轨迹目录暂无 .json 文件，请去绘制页画一条并保存"}
     selected = track_tags.selected(school_code, ra_name)
+    # 勾选里可能残留"已经被删掉/改名"的轨迹名：以前原样返回，界面就显示
+    # 「已勾 4 条」而目录里只剩 1 条。这里按目录实际文件剔一遍，变了就写回。
+    existing = {Path(p).stem.casefold() for p in paths}
+    kept = [n for n in selected if str(n).casefold() in existing]
+    if len(kept) != len(selected):
+        dropped = [n for n in selected if str(n).casefold() not in existing]
+        try:
+            track_tags.set_selected(school_code, ra_name, kept, tracks_dir)
+        except (OSError, ValueError):
+            pass
+        _log.info("[/track/query] %s/%s 勾选里有 %d 条已不存在，已剔除：%s",
+                  school_code, ra_name, len(dropped), "、".join(map(str, dropped)))
+        selected = kept
     if file:
         matches = [p for p in paths if Path(p).stem.casefold() == file.casefold()]
         if not matches:

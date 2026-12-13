@@ -1393,11 +1393,18 @@ let drPoints=[],drMarkers=[],drLine=null,drFence=[],drCps=[],drDrawing=false,drC
 let drHealthMarkers=[],drHealthDefects=[],drDirty=false,drCurrentTrack='',drMenuIndex=-1,drTrackQuerySerial=0,drHealthQuerySerial=0;
 
 const bridgeApi=()=>(window.pywebview&&window.pywebview.api)?window.pywebview.api:null;
+const CALL_TIMEOUT_MS=180000;   // 单个桥调用最长等 3 分钟（同步跑完一次步约 5~8 分钟，走的是轮询不占这个）
 async function call(name,args={}){
   const b=bridgeApi();
   if(!b)throw Error('应用未就绪，请重启');
   if(typeof b[name]!=='function')throw Error('不支持的调用: '+name);
-  const r=await b[name](args);
+  // 兜底超时：万一后端没把响应送回来（页面重载、桥接异常），
+  // 以前这个 Promise 会永远挂着，按钮一直是 disabled，看着就像"卡死"。
+  let timer=null;
+  const guard=new Promise((_,rej)=>{
+    timer=setTimeout(()=>rej(Error('调用超时（'+name+'），请重试或重启程序')),CALL_TIMEOUT_MS);
+  });
+  const r=await Promise.race([b[name](args),guard]).finally(()=>{if(timer)clearTimeout(timer);});
   if(r&&r.__error)throw Error(r.__error);
   return r;
 }
@@ -1426,7 +1433,7 @@ function show(name){
     document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.v===name));
     if(name==='rec')loadRecords();
     if(name==='set'){collapseSetCards();fillSettings();}
-    if(name==='home')refreshTrackHint();
+    if(name==='home'){refreshTrackHint();refreshHomeTrack();}
     if(name==='draw')initDrawView();
   }catch(e){
     console.error('[view] 切换出错',e);
@@ -2480,12 +2487,17 @@ async function saveTrackSelected(names){
 function paintTrackTip(){
   const btn=$('btn-track-multi'),tip=$('sel-track-tip');
   const sel=currentTrackMulti();
-  if(btn)btn.textContent=sel.length?`已勾 ${sel.length} 条轨迹（点击可改）`:'选择轨迹（未勾选=不能跑步）';
-  if(tip)tip.textContent=!trackFilesCache.length
+  const total=trackFilesCache.length;
+  // 两个数一起显示：以前只显示"已勾 N 条"，而 N 可能包含已经被删掉的文件名，
+  // 跟目录里的实际条数对不上（勾选记录不会自己清理）。现在 已勾/共 一起给。
+  if(btn)btn.textContent=sel.length
+    ?`已勾 ${sel.length} / 共 ${total} 条`
+    :(total?`选择轨迹（共 ${total} 条）`:'选择轨迹（未勾选=不能跑步）');
+  if(tip)tip.textContent=!total
     ?'轨迹目录里还没有 .json，先去「设置 → 跑区轨迹绘制」画一条'
     :(sel.length
-      ?`本跑区只在这 ${sel.length} 条里随机：${sel.join('、')}`
-      :'未勾选轨迹，不能跑步；点「多选」至少勾一条');
+      ?`轨迹目录共 ${total} 条，本次只在这 ${sel.length} 条里随机：${sel.join('、')}`
+      :`轨迹目录共 ${total} 条，还没勾选（不能跑步）；点「选择轨迹」至少勾一条`);
 }
 async function refreshHomeTrack(){
   const btn=$('btn-track-multi'),tip=$('sel-track-tip');
@@ -4195,6 +4207,10 @@ $('btn-dr-save').addEventListener('click',async()=>{
       await queryTrack(saved.file||'');
       refreshRouteHealth();
     }
+    // 保存完立刻把主页的轨迹池刷一遍：以前这里什么都不做，
+    // 主页的 trackFilesCache 还是进入程序时那份，必须重启才看得见新轨迹。
+    try{await refreshHomeTrack();}catch(e){}
+    if(typeof refreshTrackHint==='function'){try{await refreshTrackHint();}catch(e){}}
   }catch(e){note.className='task-note err';note.textContent=e.message;}
   finally{
     if($('btn-dr-check')&&!drChecked)btn.disabled=true;
