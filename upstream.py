@@ -282,9 +282,13 @@ async def list_schools(uuid: str, device_name: str) -> list[dict]:
 async def login(
     user: str, password: str, uuid: str, device_name: str,
     school_url: str, school_code: str, preferred_path: str = "",
+    school_id: str = "",
 ) -> dict:
+    """school_code 是本机学校的唯一标识（重号学校会带别名，如 125-2），
+    school_id 才是发给平台的原生 schoolId。两者不同时以 school_id 为准。"""
+    upstream_id = (school_id or school_code or "").strip()
     body = json.dumps(
-        {"password": password, "schoolId": school_code, "userName": user, "type": "1"},
+        {"password": password, "schoolId": upstream_id, "userName": user, "type": "1"},
         separators=(",", ":"),
     )
     lock = _get_login_path_lock(school_code)
@@ -600,6 +604,7 @@ async def yun_run(
     track_files: Optional[List[str]] = None,   # 界面勾选的轨迹；空 = 该跑区全部
     lane_m: float = 0.0,                       # 多账号同跑时的车道偏移（沿法向，米）
     replay_points: Optional[List[dict]] = None,   # 真机回放：临时点集（不落盘、不进轨迹池）
+    school_id: Optional[str] = None,             # 平台 schoolId；重号学校由上层解析后传入
 ) -> dict | None:
     t0 = time.monotonic()
     logger.info(
@@ -712,7 +717,7 @@ async def yun_run(
         record_id=record_id,
         user=user,
         ra_name=ra_name,
-        school_id=school_code,
+        school_id=school_id or school_code,
         pace_range_min_per_km=pace_range_min_per_km,
         cadence_range_spm=cadence_range_spm,
         route_mode="auto",

@@ -1243,7 +1243,7 @@ body.dark .dd-panel{background:rgba(20,24,29,.985)!important}
           <details class="app-card set-acc">
             <summary><span class="v-label">关于</span><i class="acc-chev">▾</i></summary>
             <div class="acc-body">
-            <div class="ab-top"><b>茉莉 · 云运动</b><span class="pill gold">v2.5</span></div>
+            <div class="ab-top"><b>茉莉 · 云运动</b><span class="pill gold">v2.6</span></div>
             <p class="ab-desc">校园跑步 App「云运动」的第三方桌面客户端，仅供学习交流与技术研究。账号、轨迹、照片等数据只存本机。</p>
             <button class="ab-url" id="btn-repo" type="button">github.com/zsnmsl/moli-cloud-sports-new</button>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:2px">
@@ -2061,6 +2061,7 @@ async function loadSchools(){
   try{
     const d=await call('schools');
     schools=d.schools||[];
+    if(schools.length<=2){try{await new Promise(r=>setTimeout(r,1500));const d2=await call('schools');if((d2.schools||[]).length>schools.length)schools=d2.schools;}catch(_){}}
     $('school-btn-label').textContent='选择学校（'+schools.length+' 所）';
     const acct=JSON.parse(localStorage.getItem(LS.acct)||'null');
     const code=(acct&&acct.school_code)||(session&&session.school_code)||'';

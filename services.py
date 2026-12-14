@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import logging.handlers
 import os
@@ -15,6 +16,7 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional, Tuple
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict
 
@@ -132,12 +134,76 @@ _cache_last_error: str = ""
 _cache_summary: str = ""
 _cache_last_diff: dict = {}
 SCHOOL_REFRESH_MIN_INTERVAL_S = 15
+# 拉取失败后的冷却时间：既不会一次失败就锁死 15 秒，也不会把上游打成压测
+SCHOOL_REFRESH_FAIL_BACKOFF_S = 5
+_refresh_backoff_until: float = 0.0
 _refresh_last_mono: float = -1e9
 
 # 学校列表服务不可用时的兜底，保证核心学校仍可登录
 _FALLBACK_SCHOOLS: dict[str, dict] = {
-    "106": {"schoolName": "滁州学院", "schoolUrl": "https://tiyu.chzu.edu.cn:8010/m-api"},
+    "106": {"schoolName": "滁州学院", "schoolUrl": "https://tiyu.chzu.edu.cn:8010/m-api", "schoolId": "106"},
+    # 上游 125 号被「安徽农业大学（内网 192.168.5.134）」占用过一次，导致三联学院从列表里消失
+    "125": {"schoolName": "安徽三联学院", "schoolUrl": "https://sports.aiyyd.com:8000/", "schoolId": "125"},
 }
+
+# 学校信息本地覆盖：data/school_override.json
+# 典型用途：上游给的是内网地址（如 192.168.5.134:8080），拿到公网地址后写在这里即可，不用改代码。
+# 例：{"安徽农业大学": {"schoolUrl": "http://1.2.3.4:8080/"}}
+_SCHOOL_OVERRIDE_FILE = Path(__file__).resolve().parent / "data" / "school_override.json"
+
+# 手动剔除的学校：安徽农业大学与安徽三联学院共用 schoolCode/schoolId=125，
+# 平台只给它一条 192.168.5.134 内网地址，校外根本连不上，按使用要求直接不显示。
+_SKIP_SCHOOL_NAMES: set[str] = {"安徽农业大学"}
+
+# 内网 / 保留地址：校外访问不到，不能拿它覆盖同编码的云端学校
+_PRIVATE_HOST_RE = re.compile(
+    r"^(10\.|127\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)"
+)
+
+
+def _usable_school_url(url: str) -> bool:
+    """判断学校站点地址是否可用（过滤内网、本机、空值）。"""
+    try:
+        host = (urlparse(url).hostname or "").strip().lower()
+    except Exception:
+        return False
+    if not host or host == "localhost":
+        return False
+    return _PRIVATE_HOST_RE.match(host) is None
+
+
+def _apply_school_overrides(cache: dict[str, dict]) -> None:
+    """按本地编码或学校名覆盖 schoolUrl/schoolName/schoolId，缺文件则什么都不做。"""
+    try:
+        if not _SCHOOL_OVERRIDE_FILE.exists():
+            return
+        overrides = json.loads(_SCHOOL_OVERRIDE_FILE.read_text(encoding="utf-8")) or {}
+    except Exception as e:  # noqa: BLE001 - 配置坏了不能把整个列表拖下去
+        logger.warning("[cache] 学校覆盖配置读取失败：%s", e)
+        return
+    if not isinstance(overrides, dict):
+        logger.warning("[cache] 学校覆盖配置必须是 {编码或校名: {...}} 的字典")
+        return
+    for key, patch in overrides.items():
+        if not isinstance(patch, dict):
+            continue
+        target = cache.get(str(key))
+        if target is None:
+            target = next((v for v in cache.values() if v.get("schoolName") == str(key)), None)
+        if target is None:
+            logger.warning("[cache] 覆盖配置里的 %s 不在当前列表里，已忽略", key)
+            continue
+        if patch.get("schoolUrl"):
+            target["schoolUrl"] = str(patch["schoolUrl"]).strip()
+        if patch.get("schoolName"):
+            target["schoolName"] = str(patch["schoolName"]).strip()
+        if patch.get("schoolId"):
+            target["schoolId"] = str(patch["schoolId"]).strip()
+        logger.info("[cache] 本地覆盖生效：%s -> %s", key, target)
+
+
+# 启动即带兜底学校：上游首次拉取失败时，下拉框也不会整个空掉
+_school_cache.update({k: dict(v) for k, v in _FALLBACK_SCHOOLS.items()})
 
 
 def _now_str() -> str:
@@ -169,31 +235,82 @@ async def refresh_school_cache(force: bool = False) -> dict:
     """刷新学校内存缓存，返回本次变更摘要 {added, removed, moved, skipped, summary}。
     """
     global _school_cache, _cache_loaded, _cache_last_refresh, _cache_last_error
-    global _cache_summary, _cache_last_diff, _refresh_last_mono
+    global _cache_summary, _cache_last_diff, _refresh_last_mono, _refresh_backoff_until
 
     now = time.monotonic()
-    if not force and now - _refresh_last_mono < SCHOOL_REFRESH_MIN_INTERVAL_S:
+    # 只在"已经成功装载过"的情况下按 15 秒节流；没装载过就一定要拿到锁去联网，
+    # 否则界面启动阶段的那次查询会拿着兜底 2 所直接返回，界面就再也不刷新了。
+    if not force and (now < _refresh_backoff_until
+                      or (_cache_loaded and now - _refresh_last_mono < SCHOOL_REFRESH_MIN_INTERVAL_S)):
         return {"skipped": True, "throttled": True, "kept": len(_school_cache),
                 "added": [], "removed": [], "moved": [], "summary": _cache_summary}
     _refresh_last_mono = now
 
-    temp_uuid = gen_device_id()
-    device_name = have_device_name()
-    schools = await list_schools(uuid=temp_uuid, device_name=device_name)
-    if not schools:
-        _cache_last_error = _now_str() + " 上游返回空列表，已保留旧缓存"
-        logger.warning("[cache] 学校列表返回空，跳过本轮覆盖（当前仍用 %d 所）", len(_school_cache))
-        return {"skipped": True, "kept": len(_school_cache),
-                "added": [], "removed": [], "moved": [], "summary": _cache_summary}
-
+    # 整段刷新（含联网）都放在锁里：界面在启动阶段就会来问一次学校列表，
+    # 以前只锁"写缓存"，第二次调用会拿着兜底的 2 所直接返回并被界面渲染，
+    # 等真正的 100 所回来界面也不再刷新 —— 表现就是只剩滁州学院和三联学院。
     async with _cache_lock:
-        online = {
-            s["schoolCode"]: {
-                "schoolName": s.get("schoolName", ""),
-                "schoolUrl":  s.get("schoolUrl", ""),
-            }
-            for s in schools if s.get("schoolUrl")
-        }
+        now = time.monotonic()
+        if not force and (now < _refresh_backoff_until
+                          or (_cache_loaded and now - _refresh_last_mono < SCHOOL_REFRESH_MIN_INTERVAL_S)):
+            return {"skipped": True, "throttled": True, "kept": len(_school_cache),
+                    "added": [], "removed": [], "moved": [], "summary": _cache_summary}
+        _refresh_last_mono = now
+
+        temp_uuid = gen_device_id()
+        device_name = have_device_name()
+        # 上游偶发抖动（网关限速/DNS 抽风）时不要一次失败就把下拉框清空，重试三次再说
+        schools: list[dict] = []
+        for attempt in range(1, 4):
+            schools = await list_schools(uuid=temp_uuid, device_name=device_name)
+            if schools:
+                break
+            logger.warning("[cache] 学校列表第 %d 次拉取为空，%.1f 秒后重试", attempt, 0.8 * attempt)
+            await asyncio.sleep(0.8 * attempt)
+        if not schools:
+            _refresh_backoff_until = time.monotonic() + SCHOOL_REFRESH_FAIL_BACKOFF_S
+            _cache_last_error = _now_str() + " 上游返回空列表，已保留旧缓存"
+            logger.warning("[cache] 学校列表返回空，跳过本轮覆盖（当前仍用 %d 所）", len(_school_cache))
+            return {"skipped": True, "kept": len(_school_cache),
+                    "added": [], "removed": [], "moved": [], "summary": _cache_summary}
+
+        # 上游 schoolCode 会重复（125 同时给了安徽三联学院和安徽农业大学），
+        # 直接用 dict 推导会让后出现的一条把先出现的整条覆盖掉，
+        # 于是三联学院这种"先出现"的学校从在线列表里凭空消失。
+        # 现在的做法：同编码的多条记录全都保留，第 2 条起挂本机别名
+        # （125、125-2……），entry.schoolId 记住真正的平台 schoolId，
+        # 登录/跑步回包仍然发 125，两所学校可以并存且互不干扰。
+        candidates: dict[str, list[dict]] = {}
+        for s in schools:
+            code = str(s.get("schoolCode") or "").strip()
+            url = str(s.get("schoolUrl") or "").strip()
+            name = str(s.get("schoolName") or "").strip()
+            if not code or not url:
+                continue
+            if name in _SKIP_SCHOOL_NAMES:
+                logger.info("[cache] 按本地配置剔除学校：%s（%s）", name, url)
+                continue
+            candidates.setdefault(code, []).append(
+                {"schoolName": name, "schoolUrl": url}
+            )
+
+        online: dict[str, dict] = {}
+        for code, items in candidates.items():
+            # 公网可达的排前面，保证"正牌"编码留给能直接用的那所
+            ordered = [i for i in items if _usable_school_url(i["schoolUrl"])]
+            ordered += [i for i in items if not _usable_school_url(i["schoolUrl"])]
+            for index, item in enumerate(ordered, start=1):
+                local_code = code if index == 1 else f"{code}-{index}"
+                online[local_code] = {
+                    "schoolName": item["schoolName"],
+                    "schoolUrl": item["schoolUrl"],
+                    "schoolId": code,
+                }
+                if index > 1:
+                    logger.warning(
+                        "[cache] 学校编码 %s 重号：%s（%s）挂到本机别名 %s，上游 schoolId 仍为 %s",
+                        code, item["schoolName"], item["schoolUrl"], local_code, code,
+                    )
         if not online:
             _cache_last_error = _now_str() + " 上游列表里没有任何带 schoolUrl 的记录，已保留旧缓存"
             logger.warning("[cache] %s（当前仍用 %d 所）", _cache_last_error, len(_school_cache))
@@ -201,6 +318,7 @@ async def refresh_school_cache(force: bool = False) -> dict:
                     "added": [], "removed": [], "moved": [], "summary": _cache_summary}
 
         new_cache = {**_FALLBACK_SCHOOLS, **online}
+        _apply_school_overrides(new_cache)
         diff = _diff_school_cache(_school_cache, new_cache)
         _school_cache = new_cache
         _cache_loaded = True
@@ -232,12 +350,40 @@ def get_school_info(school_code: str) -> dict | None:
     return _school_cache.get(school_code)
 
 
+def school_upstream_id(school_code: str) -> str:
+    """本机学校编码 → 平台 schoolId。
+
+    正常学校两者相同；重号学校（125-2）本地带别名，发给平台的仍是 125。
+    """
+    code = str(school_code or "").strip()
+    info = _school_cache.get(code)
+    return str((info or {}).get("schoolId") or code).strip()
+
+
+def _school_code_sort_key(code: str) -> tuple:
+    """学校编码排序键：数字升序；重号别名（如 125-2）紧跟在本体 125 后面。"""
+    text = str(code or "").strip()
+    head, _, tail = text.partition("-")
+    try:
+        num = int(head)
+    except ValueError:
+        num = 10 ** 9
+    sub = int(tail) if tail.isdigit() else 0
+    return (num, sub, text)
+
+
 def get_all_school_names() -> list[dict]:
-    """返回所有学校名称列表"""
-    return [
-        {"schoolName": v["schoolName"], "schoolCode": code}
+    """返回所有学校名称列表（含重号学校别名），按 schoolCode 升序。"""
+    rows = [
+        {
+            "schoolName": v["schoolName"],
+            "schoolCode": code,
+            "schoolId": v.get("schoolId") or code,
+            "alias": bool(v.get("schoolId")) and v.get("schoolId") != code,
+        }
         for code, v in _school_cache.items()
     ]
+    return sorted(rows, key=lambda item: _school_code_sort_key(item["schoolCode"]))
 
 
 from upstream import (
@@ -482,7 +628,7 @@ async def api_preflight(req: PreflightRequest) -> dict:
         payloads = await asyncio.to_thread(
             track_gen.generate_run_data,
             target_distance=distance, record_id="preflight", user="preflight",
-            ra_name=req.ra_name or "", school_id=req.school_code,
+            ra_name=req.ra_name or "", school_id=school_upstream_id(req.school_code),
             pace_range_min_per_km=pace_range, cadence_range_spm=cadence_range,
             stride_range=stride_range, random_seed=seed,
             style=dict(options["style"]),
@@ -716,6 +862,7 @@ async def api_login(req: LoginRequest):
     raw = await login(
         req.user, req.password, device_uuid, device_name,
         school_url=school_url, school_code=req.school_code,
+        school_id=school_upstream_id(req.school_code),
     )
     token = _login_token_or_raise(raw)
     info = await get_student_info(
@@ -856,6 +1003,7 @@ async def api_yun_run(req: YunRunRequest):
     kwargs = dict(
         school_url=school_url,
         school_code=req.school_code,
+        school_id=school_upstream_id(req.school_code),
         uuid=req.uuid,
         device_name=req.device_name,
         token=req.token,
