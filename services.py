@@ -52,18 +52,10 @@ class AppError(Exception):
 
 
 _tasks: dict[str, dict] = {}
-_running_users: set[str] = set()  # 仅防同一账号重复提交，单事件循环内无需锁
+_running_users: set[str] = set()  # 个人版同一时间只允许一个跑步任务
 _RUN_TASKS: dict[str, "asyncio.Task"] = {}
-_TASK_ACCOUNTS: dict[str, str] = {}
-_MULTI_PLANS: dict[str, dict] = {}
-_MULTI_PLAN_TTL_S = 600.0
 
 
-def _prune_multi_plans() -> None:
-    now = time.monotonic()
-    for pid, plan in list(_MULTI_PLANS.items()):
-        if now - float(plan.get("ts") or 0) > _MULTI_PLAN_TTL_S:
-            _MULTI_PLANS.pop(pid, None)
 _DAILY_RUN_PATH = Path(__file__).resolve().parent / "data" / "daily_runs.json"
 
 
@@ -72,88 +64,12 @@ def _run_key(school_code: str, user: str) -> str:
     return f"{str(school_code or '').strip()}:{str(user or '').strip()}"
 
 
-def cancel_tasks_for_accounts(ids: list[str]) -> int:
-    """停用账号时取消它在延迟队列/执行中的后台任务，返回取消数量。"""
-    wanted = {str(x) for x in (ids or []) if str(x)}
-    if not wanted:
-        return 0
-    keys = {
-        _run_key(row.get("school_code", ""), row.get("user", ""))
-        for row in accounts.list_accounts()
-        if str(row.get("id")) in wanted
-    }
-    cancelled = 0
-    for task_id, run_key in list(_TASK_ACCOUNTS.items()):
-        if run_key not in keys:
-            continue
-        task = _RUN_TASKS.get(task_id)
-        if task is not None and not task.done():
-            task.cancel()
-            cancelled += 1
-    return cancelled
 
 
-def _batch_lane_offset(slot: int, total: int, max_lane_m: float = 1.6) -> float:
-    """批量跑时给每个账号分配一条**以 0 为中心对称**的车道偏移。
-
-    单个账号 = 0（完全不偏）；多个账号在 ±max_lane_m 之间等距排开且均值为 0，
-    整批走线仍然压在手绘轨迹两侧，不会整体偏一边。
-    """
-    total = max(1, int(total))
-    if total <= 1:
-        return 0.0
-    step = (2.0 * max_lane_m) / (total - 1)
-    return round(-max_lane_m + step * max(0, min(total - 1, int(slot))), 3)
 
 
-def _narrow_account_range(
-    pair: Tuple[float, float], user: str, school_code: str, label: str,
-    *, min_width: float, width_frac: float, digits: int,
-    slot: int = -1, total: int = 0,
-) -> Tuple[float, float]:
-    """把一个公共区间按账号收窄成小区间。
-
-    多账号同时跑时，所有人都从同一个大区间随机，仍可能撞出相同配速/步频/步幅；
-    这里用 学校:学号 的哈希在区间内选一个稳定的小窗口，窗口仍落在用户设置的原区间内，
-    账号之间窗口不同，轨迹生成再用这个窗口取具体值，上报的步频/步幅/配速就和轨迹一致。
-    多账号调用时还会按账号序号把窗口排开，保证同批账号不会挤在同一小段里。
-    """
-    low, high = sorted((float(pair[0]), float(pair[1])))
-    span = high - low
-    if span <= 0 or span <= min_width:
-        return (low, high)
-    if total > 0 and 0 <= slot < total:
-        q = (slot + 0.5) / total
-        center = low + span * (0.15 + 0.7 * q)
-        width = min(span, max(span * 0.7 / total * 0.5, 1e-6))
-    else:
-        digest = hashlib.blake2s(
-            f"{school_code}:{user}:{label}:moli-account-metrics".encode("utf-8"),
-            digest_size=8,
-        ).digest()
-        q = int.from_bytes(digest[:4], "big") / 0xFFFFFFFF
-        center = low + span * (0.25 + 0.5 * q)
-        width = min(span, max(min_width, span * width_frac))
-    start = max(low, center - width / 2.0)
-    end = min(high, start + width)
-    if end - start < width:
-        start = max(low, end - width)
-    return (round(start, digits), round(end, digits))
 
 
-def _account_metric_ranges(
-    pace: Tuple[float, float], cadence: Tuple[float, float], stride: Tuple[float, float],
-    user: str, school_code: str, slot: int = -1, total: int = 0,
-) -> Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]:
-    """多账号各自的跑姿小区间；三项都留在用户设置的区间内。"""
-    return (
-        _narrow_account_range(pace, user, school_code, "pace",
-                              min_width=0.08, width_frac=0.12, digits=3, slot=slot, total=total),
-        _narrow_account_range(cadence, user, school_code, "cadence",
-                              min_width=3.0, width_frac=0.10, digits=1, slot=slot, total=total),
-        _narrow_account_range(stride, user, school_code, "stride",
-                              min_width=0.02, width_frac=0.10, digits=3, slot=slot, total=total),
-    )
 
 
 
@@ -613,9 +529,6 @@ def _daily_run_done(school_code: str, user: str) -> None:
         return
     # 刚跑完就别再拿"45 秒前的缓存"糊弄界面了：下一次查询必须回服务器确认
     _DAILY_CACHE.pop(key, None)
-    # 批量今日状态 / 目标进度也一起失效，界面刷新能立刻看到变化
-    _DAILY_ALL_CACHE["ts"] = 0.0
-    _GOAL_CACHE["ts"] = 0.0
     data = _daily_run_read()
     today = datetime.now().strftime("%Y-%m-%d")
     row = data.get(key)
@@ -629,142 +542,10 @@ def _daily_run_done(school_code: str, user: str) -> None:
         logger.exception("[daily_run] 保存完成标记失败 user=%s", user)
 
 
-_DAILY_ALL_CACHE: dict = {"ts": 0.0, "ids": "", "data": None}
-_DAILY_ALL_TTL_S = 45.0
-_GOAL_CACHE: dict = {"ts": 0.0, "ids": "", "data": None}
-_GOAL_TTL_S = 60.0
 
 
-async def api_daily_run_all(force: bool = False) -> dict:
-    """所有已启用账号的「今日是否已跑」：服务器记录优先，失败退回本机标记。"""
-    today = datetime.now().strftime("%Y-%m-%d")
-    rows = [a for a in accounts.list_accounts() if a.get("enabled", True)]
-    ids_key = ",".join(str(a.get("id") or "") for a in rows)
-    now_mono = time.monotonic()
-    cached = _DAILY_ALL_CACHE.get("data")
-    if (not force and cached is not None
-            and _DAILY_ALL_CACHE.get("ids") == ids_key
-            and now_mono - float(_DAILY_ALL_CACHE.get("ts") or 0) < _DAILY_ALL_TTL_S):
-        return {**cached, "cached": True}
-
-    sem = asyncio.Semaphore(4)
-
-    async def _one(row: dict) -> dict:
-        account_id = str(row.get("id") or "")
-        item = {"id": account_id, "user": str(row.get("user") or ""), "done": False,
-                "date": today, "source": "local", "note": "", "error": ""}
-        async with sem:
-            try:
-                session = await asyncio.to_thread(accounts.get_session, account_id)
-                req = DailyRunRequest(
-                    school_code=str(session.get("school_code") or ""),
-                    uuid=str(session.get("uuid") or ""),
-                    device_name=str(session.get("device_name") or ""),
-                    token=str(session.get("token") or ""),
-                    user=str(session.get("user") or ""),
-                    force=bool(force),
-                )
-                got = await api_daily_run(req)
-                item.update({
-                    "done": bool(got.get("done")),
-                    "date": str(got.get("date") or today),
-                    "source": str(got.get("source") or ""),
-                    "note": str(got.get("note") or ""),
-                    "count": int(got.get("count") or 0),
-                    "qualified_count": int(got.get("qualified_count") or 0),
-                })
-            except Exception as exc:  # noqa: BLE001 - 单账号失败不影响其它账号
-                item["error"] = getattr(exc, "detail", None) or str(exc)
-        return item
-
-    items = await asyncio.gather(*[_one(row) for row in rows]) if rows else []
-    result = {"date": today, "items": list(items)}
-    _DAILY_ALL_CACHE.update({"ts": now_mono, "ids": ids_key, "data": result})
-    return result
 
 
-async def api_account_goals(force: bool = False) -> dict:
-    """已启用账号的本学期目标进度（平台下发的达标次数 / 里程）。"""
-    today = datetime.now().strftime("%Y-%m-%d")
-    rows = [a for a in accounts.list_accounts() if a.get("enabled", True)]
-    ids_key = ",".join(str(a.get("id") or "") for a in rows)
-    now_mono = time.monotonic()
-    cached = _GOAL_CACHE.get("data")
-    if (not force and cached is not None and _GOAL_CACHE.get("ids") == ids_key
-            and now_mono - float(_GOAL_CACHE.get("ts") or 0) < _GOAL_TTL_S):
-        # 返回副本，避免 bridge 合并自定义目标字段时污染缓存里的 items。
-        return {**cached, "items": [dict(x) for x in (cached.get("items") or [])], "cached": True}
-
-    sem = asyncio.Semaphore(4)
-
-    async def _one(row: dict) -> dict:
-        account_id = str(row.get("id") or "")
-        item = {
-            "id": account_id, "user": str(row.get("user") or ""),
-            "name": str(row.get("real_name") or row.get("user") or ""),
-            "school_code": str(row.get("school_code") or ""),
-            "ok": False, "error": "",
-            "current_km": 0.0, "current_count": 0,
-            "server_km_target": 0.0, "server_count_target": 0,
-            "term": "",
-        }
-        async with sem:
-            try:
-                session = await asyncio.to_thread(accounts.get_session, account_id)
-                raw = await api_sport_info(HaveYdInfoRequest(
-                    school_code=item["school_code"],
-                    uuid=str(session.get("uuid") or ""),
-                    device_name=str(session.get("device_name") or ""),
-                    token=str(session.get("token") or ""),
-                    user=str(session.get("user") or item["user"] or ""),
-                ))
-                raw = raw if isinstance(raw, dict) else {}
-                stat = raw.get("stat") if isinstance(raw.get("stat"), dict) else {}
-                if not stat:
-                    stat = raw.get("data") if isinstance(raw.get("data"), dict) else {}
-                records = raw.get("records") if isinstance(raw.get("records"), dict) else {}
-                if isinstance(records.get("data"), dict):
-                    records = records["data"]
-
-                def _num(value, default=0.0):
-                    try:
-                        return float(value)
-                    except (TypeError, ValueError):
-                        return default
-
-                current_km = _num(stat.get("distance"), -1.0)
-                if current_km < 0:
-                    current_km = _num(records.get("sumKm"), -1.0)
-                if current_km < 0:
-                    current_km = _num(stat.get("totalMileage"), 0.0)
-                qualified = int(_num(stat.get("qualifiedCount"), 0))
-                server_count = int(_num(stat.get("raTargetNum"), 0))
-                server_km = _num(stat.get("raMileageNum"), 0.0)
-                if server_km <= 0:
-                    areas = [a for a in (session.get("run_areas") or []) if isinstance(a, dict)]
-                    bound = str(session.get("bound_ra_name") or "")
-                    area = next((a for a in areas if str(a.get("raName") or "") == bound), None)
-                    if area is None:
-                        area = areas[0] if areas else {}
-                    server_km = _num((area or {}).get("raMileageNum"), 0.0)
-                item.update({
-                    "ok": True,
-                    "current_km": round(current_km, 3),
-                    "current_count": qualified,
-                    "server_km_target": round(server_km, 3),
-                    "server_count_target": server_count,
-                    "term": str(raw.get("term") or ""),
-                })
-            except Exception as exc:  # noqa: BLE001
-                item["error"] = getattr(exc, "detail", None) or str(exc)
-        return item
-
-    items = await asyncio.gather(*[_one(row) for row in rows]) if rows else []
-    result = {"date": today, "items": list(items),
-              "term": next((str(x.get("term") or "") for x in items if x.get("term")), "")}
-    _GOAL_CACHE.update({"ts": now_mono, "ids": ids_key, "data": result})
-    # 首次返回也给副本，防止调用方合并自定义目标字段污染缓存。
-    return {**result, "items": [dict(x) for x in result["items"]]}
 
 
 async def _mark_task(task_id: str, status: str, result: str):
@@ -929,62 +710,15 @@ class YunRunRequest(BaseModel):
     fast: Optional[bool] = None
     ra_name: str
     face_base64: Optional[str] = None
-    face_profile: Optional[str] = None  # 账号绑定的人脸方案；空 = 用全局当前方案
     track_files: Optional[list[str]] = None   # 界面勾选的轨迹（文件名）；空 = 无可用轨迹
-    vary_metrics: bool = False          # 多账号同步跑：按账号收窄跑姿区间
-    metric_slot: int = -1               # 多账号批次中的序号，用于把跑姿窗口排开
-    metric_total: int = 0
-    start_delay_s: float = 0.0          # 慢速任务延迟启动，用于多账号错峰
-    defer: bool = False                 # 多账号快速模式：也转成后台任务，便于轮询进度
-    # 多账号同跑时的车道偏移（沿法向，米）：由批量入口按序号对称分配，单跑为 0
-    lane_m: float = 0.0
     # 真机回放：用内存里那份临时点集生成（不读轨迹池、不落盘）
     use_replay: bool = False
-    # 预检计划锁定的轨迹/人脸快照；仅批量预检后执行时使用
-    fixed_track_files: bool = False
-    planned_face_paths: Optional[list[str]] = None
-    # 多账号批量：真正启动前校验并按需刷新该账号登录态（401/过期）
-    refresh_account_token: bool = False
+    # 界面使用：快速/慢速都转入后台任务并轮询进度
+    background: bool = False
 
 
-class MultiRunRequest(BaseModel):
-    """主页「开始跑步」一次拉起多个已启用账号。"""
-    model_config = ConfigDict(extra="forbid")
-
-    ids: list[str]
-    target_distance: int
-    # 定时补差 / 自定义起始窗口用：按账号覆盖本次目标距离和绝对开跑延迟（秒）。
-    # 两者都按账号 id 存；给了 start_delays_s 就不再走 gap_* 的累计错峰。
-    distance_overrides: Optional[dict[str, int]] = None
-    start_delays_s: Optional[dict[str, float]] = None
-    replay: bool = False               # 本次开跑使用内存里的真机回放（临时数据）
-    ra_name: str = ""
-    area_mode: str = "single"          # single=当前跑区；random=每个账号从自己的跑区里随机
-    fast: bool = False
-    pace_range_min_per_km: Optional[Tuple[float, float]] = None
-    cadence_range_spm: Optional[Tuple[float, float]] = None
-    stride_range_m: Optional[Tuple[float, float]] = None
-    style: Optional[dict] = None
-    track_files: list[str] = []           # 主页勾选的轨迹（仅 area_mode=single 生效）；空 = 无可用轨迹
-    gap_min_seconds: float = 10.0
-    gap_max_seconds: float = 30.0
-    gap_seconds: Optional[float] = None   # 兼容旧调用：给了就按固定值，否则在区间内随机
-    vary_metrics: bool = True
-    multi_enabled: bool = True             # 兼容旧调用；当前不再作为总开关
-    plan_id: str = ""                      # 可选：复用批量预检生成的同一份随机计划
 
 
-class MultiPreflightRequest(BaseModel):
-    """批量预检：只读本机账号、跑区、人脸和轨迹，不发跑步请求。"""
-    model_config = ConfigDict(extra="forbid")
-
-    ids: list[str]
-    ra_name: str = ""
-    area_mode: str = "single"
-    multi_enabled: bool = True
-    # 没配账号级距离的账号要拿它当"主页单次距离"；以前这里读的是一个不存在的字段，
-    # 于是所有"没单独设距离"的账号预检都报 AttributeError。
-    target_distance: int = 2000
 
 
 class HaveYdInfoRequest(BaseModel):
@@ -1052,7 +786,7 @@ async def api_login(req: LoginRequest):
     provided_uuid = (req.uuid or "").strip()
     normalized_uuid = normalize_device_id(req.uuid) if provided_uuid else ""
     if req.password:
-        # 密码登录/切换：按账号分配独立设备 ID，避免多账号共用同一个 uuid。
+        # 密码登录：同一账号沿用已有设备 ID，换账号时重新生成。
         device_uuid = accounts.device_for_login(
             req.user, req.school_code, normalized_uuid or "", have_password=True
         )
@@ -1235,12 +969,10 @@ async def _refresh_tokens_if_invalid(school_code: str, user: str, token: str,
             str(fresh.get("device_name") or device_name or ""), True)
 
 
-async def _do_yun_run(task_id: str, user: str, kwargs: dict, start_delay_s: float = 0.0, refresh_token: bool = False):
+async def _do_yun_run(task_id: str, user: str, kwargs: dict):
     """后台任务：执行一次跑步提交，全程 await。
 
     三处容易踩的坑都在这里兜住了：
-    - 错峰 sleep 必须放在 try/finally 里，否则"延迟期间被取消"会让账号一直占着
-      `_running_users`、任务行永远停在 pending（界面一直转圈、按钮再也点不动）；
     - `yun_run` 在"批列表为空"时会返回 None，以前被当成 done，还顺手写了"今日已跑"；
     - 任务行的 result 不再写整份 kwargs（里面有 token 和设备号）。
     """
@@ -1248,14 +980,7 @@ async def _do_yun_run(task_id: str, user: str, kwargs: dict, start_delay_s: floa
     temp_face_path = kwargs.get("face_image_path")
     status, result_str = "failed", "任务没有正常结束"
     try:
-        if start_delay_s > 0:
-            logger.info("[_do_yun_run] task_id=%s 延迟 %.0f 秒启动", task_id, start_delay_s)
-            await asyncio.sleep(float(start_delay_s))
-        # 延迟期间账号可能被停用；必须在真正提交前重新检查，不能沿用提交时的状态。
-        if accounts.identity_enabled(kwargs.get("school_code", ""), user) is False:
-            raise AppError("该账号已停用，本次跑步已取消")
-        if refresh_token:
-            await _ensure_run_token(kwargs, reason=f"task={task_id}")
+        await _ensure_run_token(kwargs, reason=f"task={task_id}")
         logger.info(
             "[/yun_run] %s后台任务启动 task_id=%s 目标=%dm 人脸=%s",
             "快速" if kwargs.get("fast") else "慢速",
@@ -1275,7 +1000,7 @@ async def _do_yun_run(task_id: str, user: str, kwargs: dict, start_delay_s: floa
         except Exception as e:
             # 只允许在跑步真正开始前（getHomeRunInfo 阶段）做一次安全重登重试，
             # 避免提交了部分跑步数据后重跑造成重复/半条记录。
-            if refresh_token and _is_auth_error(e):
+            if _is_auth_error(e):
                 logger.warning("[token] 开跑前登录态失效，刷新后重试 task_id=%s", task_id)
                 await _ensure_run_token(kwargs, reason=f"retry={task_id}")
                 result = await yun_run(**kwargs, on_progress=_progress)
@@ -1290,7 +1015,7 @@ async def _do_yun_run(task_id: str, user: str, kwargs: dict, start_delay_s: floa
         else:
             status, result_str = "done", str(result)
     except asyncio.CancelledError:
-        status, result_str = "failed", "任务被取消（账号已停用或客户端退出）"
+        status, result_str = "failed", "任务被取消"
         logger.warning("[_do_yun_run] task_id=%s 被取消", task_id)
         raise
     except AppError as e:
@@ -1311,37 +1036,41 @@ async def _do_yun_run(task_id: str, user: str, kwargs: dict, start_delay_s: floa
         logger.info("[/yun_run] task_id=%s status=%s result=%s", task_id, status, result_str)
 
 
-def _spawn_yun_task(task_id: str, user: str, kwargs: dict, start_delay_s: float, refresh_token: bool = False):
-    """创建并登记后台跑步任务，支持按账号停用取消。"""
+def _spawn_yun_task(task_id: str, user: str, kwargs: dict):
+    """创建并登记个人后台跑步任务。"""
     run_key = _run_key(kwargs.get("school_code", ""), user)
 
     async def runner():
         try:
-            await _do_yun_run(task_id, user, kwargs, start_delay_s, refresh_token=refresh_token)
+            await _do_yun_run(task_id, user, kwargs)
         finally:
             _RUN_TASKS.pop(task_id, None)
-            _TASK_ACCOUNTS.pop(task_id, None)
             _running_users.discard(run_key)
 
     task = asyncio.create_task(runner())
     _RUN_TASKS[task_id] = task
-    _TASK_ACCOUNTS[task_id] = run_key
-    # 创建和登记之间可能已经有停用操作：登记后立即复查，避免漏取消。
-    if accounts.identity_enabled(kwargs.get("school_code", ""), user) is False:
-        task.cancel()
 
     def _done(t):
         if t.cancelled():
             row = _tasks.get(task_id)
             if row and row.get("status") in ("pending", "running"):
-                row.update(status="failed", result="任务被取消（账号已停用）",
+                row.update(status="failed", result="任务被取消",
                            updated_at=datetime.now())
         _RUN_TASKS.pop(task_id, None)
-        _TASK_ACCOUNTS.pop(task_id, None)
         _running_users.discard(run_key)
 
     task.add_done_callback(_done)
     return task
+
+
+async def cancel_running_tasks() -> dict:
+    """退出登录时停掉当前个人任务，避免旧任务在后台继续消耗账号。"""
+    tasks = [task for task in _RUN_TASKS.values() if not task.done()]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    return {"cancelled": len(tasks)}
 
 
 async def api_yun_run(req: YunRunRequest):
@@ -1354,9 +1083,6 @@ async def api_yun_run(req: YunRunRequest):
 
     if req.target_distance > 5000:
         raise AppError("target_distance 不能超过 5000")
-    # 停用账号不参与任何活动：即使命令行/旧页面直接发起单跑也拦下来。
-    if accounts.identity_enabled(req.school_code, req.user) is False:
-        raise AppError("该账号已停用，启用后才能继续跑步")
 
     actual_distance = min(req.target_distance + random.randint(0, 150), 5000)
     school_url = await resolve_school_url(req.school_code)
@@ -1411,24 +1137,6 @@ async def api_yun_run(req: YunRunRequest):
     if "stride_range" not in kwargs:
         kwargs["stride_range"] = _pair(options["stride_range_m"])
 
-    if req.vary_metrics:
-        pace_rng, cadence_rng, stride_rng = _account_metric_ranges(
-            kwargs["pace_range_min_per_km"],
-            kwargs["cadence_range_spm"],
-            kwargs["stride_range"],
-            req.user, req.school_code,
-            slot=req.metric_slot, total=req.metric_total,
-        )
-        kwargs["pace_range_min_per_km"] = pace_rng
-        kwargs["cadence_range_spm"] = cadence_rng
-        kwargs["stride_range"] = stride_rng
-        logger.info(
-            "[/yun_run] 多账号跑姿收窄 user=%s 配速=%s 步频=%s 步幅=%s",
-            req.user, pace_rng, cadence_rng, stride_rng,
-        )
-
-    if req.lane_m:
-        kwargs["lane_m"] = float(req.lane_m)
     if req.use_replay:
         pts = replay_points_for(req.school_code, req.user)
         if not pts:
@@ -1437,51 +1145,27 @@ async def api_yun_run(req: YunRunRequest):
     if req.fast is not None:
         kwargs["fast"] = req.fast
     # 轨迹：必须明确勾选；未勾选 = 没有可用轨迹，不再回退整个目录。
-    if req.fixed_track_files:
-        picked_tracks = [str(n).strip() for n in (req.track_files or []) if str(n).strip()]
-    else:
-        picked_tracks = track_tags.selected(req.school_code, req.ra_name)
-        if not picked_tracks and req.track_files:
-            picked_tracks = [str(n).strip() for n in req.track_files if str(n).strip()]
+    picked_tracks = track_tags.selected(req.school_code, req.ra_name)
+    if not picked_tracks and req.track_files:
+        picked_tracks = [str(n).strip() for n in req.track_files if str(n).strip()]
     if not picked_tracks:
         raise AppError("当前跑区没有勾选轨迹，请先在「选择轨迹」里勾选至少一条")
     kwargs["track_files"] = picked_tracks
     logger.info("[/yun_run] 使用轨迹 user=%s 勾选=%s", req.user, picked_tracks)
     run_key = _run_key(req.school_code, req.user)
-    if run_key in _running_users:
-        raise AppError("该账号当前正在跑步，请稍后再试")
+    if _running_users:
+        raise AppError("当前已有跑步任务在运行，请稍后再试")
     face_image_path = None
-    # 账号库是绑定的唯一事实源；请求里的 face_profile 不能绕过绑定。
-    try:
-        stored_session = accounts.get_session(accounts.account_id({"user": req.user, "school_code": req.school_code}))
-        bound_profile = str(stored_session.get("face_profile") or "").strip()
-    except ValueError:
-        bound_profile = str(req.face_profile or "").strip()
-    if req.planned_face_paths is not None:
-        kwargs["face_image_paths"] = [str(x) for x in req.planned_face_paths]
-        logger.info("[/yun_run] 使用预检锁定人脸 user=%s 照片=%d",
-                    req.user, len(req.planned_face_paths))
-    elif req.face_base64:
+    if req.face_base64:
         face_image_path = _resolve_face_file(req.user, None, req.face_base64, None, persist=False)
         kwargs["face_image_path"] = face_image_path
-    elif bound_profile:
-        pool = face_profiles.paths_for(bound_profile)
-        if not pool:
-            raise AppError(f"账号绑定的人脸方案「{bound_profile}」没有可用照片")
-        kwargs["face_image_paths"] = pool
-        logger.info("[/yun_run] 使用账号绑定人脸方案 user=%s profile=%s 照片=%d",
-                    req.user, bound_profile, len(pool))
     else:
         pool = face_profiles.active_paths()
         if pool:
             kwargs["face_image_paths"] = pool
 
-    if req.refresh_account_token and not req.defer:
+    if req.fast and not req.background:
         await _ensure_run_token(kwargs, reason="fast_run")
-    if req.fast and not req.defer:
-        # 快速单跑也必须重新检查；不能绕过后台任务的停用取消保护。
-        if accounts.identity_enabled(req.school_code, req.user) is False:
-            raise AppError("该账号已停用，启用后才能继续跑步")
         _running_users.add(run_key)
         try:
             result = await yun_run(**kwargs)
@@ -1507,398 +1191,23 @@ async def api_yun_run(req: YunRunRequest):
         _tasks[task_id] = {
             "task_id": task_id, "user": req.user, "status": "pending",
             "school_code": str(req.school_code or ""),
-            "account_id": accounts.account_id({"user": str(req.user or ""), "school_code": str(req.school_code or "")}),
             "result": None, "progress": {},          # 界面圆环读这个（纯本机数据，不额外发包）
             "created_at": datetime.now(), "updated_at": datetime.now(),
         }
         _running_users.add(run_key)
-        _spawn_yun_task(task_id, req.user, kwargs, req.start_delay_s,
-                        refresh_token=bool(req.refresh_account_token))
-        logger.info("[/yun_run] 任务已创建 task_id=%s 延迟=%.0fs", task_id, req.start_delay_s)
+        _spawn_yun_task(task_id, req.user, kwargs)
+        logger.info("[/yun_run] 任务已创建 task_id=%s", task_id)
         return {"task_id": task_id, "status": "pending"}
 
 
-def _pick_multi_area(areas: list, wanted_area: str, area_mode: str, school_code: str = ""):
-    """从某个账号自己的跑区里选本次跑区；random 绝不跨账号/跨学校。
-
-    随机模式优先从「有轨迹文件」的跑区里抽，保证抽到就能生成；
-    如果一个带轨迹的候选都没有，则回退到当前选中的跑区，再退回该账号的第一个跑区。
-    """
-    valid = [a for a in (areas or []) if isinstance(a, dict) and str(a.get("raName") or "").strip()]
-    if not valid:
-        return None
-    mode = str(area_mode or "single").strip().lower()
-    if mode == "random":
-        with_tracks = [a for a in valid
-                       if _multi_track_files(school_code, str(a.get("raName") or "").strip())]
-        if with_tracks:
-            return random.choice(with_tracks)
-        # 回退顺序：当前选中跑区 -> 账号第一个跑区。
-        # 目的：随机池为空时不要直接把账号判失败；真正没有轨迹时让该账号在提交阶段单独失败。
-        if wanted_area:
-            for area in valid:
-                if str(area.get("raName") or "").strip() == wanted_area:
-                    return area
-        return valid[0]
-    if wanted_area:
-        for area in valid:
-            if str(area.get("raName") or "").strip() == wanted_area:
-                return area
-        raise ValueError(f"该账号没有跑区「{wanted_area}」，请改用随机跑区或先切换该账号刷新跑区")
-    return valid[0]
 
 
-def _multi_track_files(school_code: str, ra_name: str = "") -> list[str]:
-    """本机轨迹池：只返回该跑区明确勾选的文件；未勾选返回空。"""
-    tracks_dir = Path(track_gen.DEFAULT_TRACKS_DIR) / str(school_code or "")
-    return track_tags.paths_for(school_code, ra_name, tracks_dir)
 
 
-def _multi_face_pool(session: dict) -> tuple[str, int]:
-    profile = str(session.get("face_profile") or "").strip()
-    if profile:
-        return profile, len(face_profiles.paths_for(profile))
-    active = face_profiles.status().get("active") or ""
-    return active, len(face_profiles.paths_for(active)) if active else 0
 
 
-async def api_multi_preflight(req: MultiPreflightRequest):
-    """批量预检：逐账号检查 token、跑区、人脸和轨迹文件，不发任何跑步请求。"""
-    ids: list[str] = []
-    for raw in req.ids:
-        account_id = str(raw).strip()
-        if account_id and account_id not in ids:
-            ids.append(account_id)
-    if not ids:
-        raise AppError("没有指定要预检的账号")
-    if len(ids) > 20:
-        raise AppError("一次最多预检 20 个账号")
-    enabled_ids = {str(a.get("id")) for a in accounts.list_accounts() if a.get("enabled", True)}
-    dropped = [x for x in ids if x not in enabled_ids]
-    if dropped:
-        logger.info("[multi_preflight] 跳过已停用/不存在的账号：%s", dropped)
-        ids = [x for x in ids if x in enabled_ids]
-    if not ids:
-        raise AppError("没有已启用的账号可预检")
-    area_mode = str(req.area_mode or "single").strip().lower()
-    if area_mode not in ("single", "random"):
-        raise AppError("area_mode 只能是 single 或 random")
-    wanted_area = (req.ra_name or "").strip()
-    _prune_multi_plans()
-    items: list[dict] = []
-    plan_items: dict[str, dict] = {}
-    for account_id in ids:
-        item = {
-            "id": account_id, "user": "", "school_code": "", "ra_name": "",
-            "ok": False, "error": "", "warnings": [],
-            "face_profile": "", "face_count": 0, "track_count": 0,
-            "distance_m": int(req.target_distance),
-        }
-        plan_tracks: list[str] = []
-        plan_face_paths: list[str] = []
-        account_face_profile = ""
-        bound = ""
-        try:
-            session = accounts.get_session(account_id)
-            item["user"] = str(session.get("user") or "")
-            item["school_code"] = str(session.get("school_code") or "")
-            if not str(session.get("token") or "").strip():
-                raise AppError("登录态为空，请重新登录该账号")
-            if not await _token_usable(session):
-                session = await _relogin_account_session(
-                    item["school_code"], item["user"], reason="multi_preflight")
-                item["warnings"].append("登录态已失效，已自动重新登录")
-            areas = [a for a in (session.get("run_areas") or [])
-                     if isinstance(a, dict) and str(a.get("raName") or "").strip()]
-            if not areas:
-                raise AppError("该账号没有可用跑区，请先切换账号刷新跑区")
-            profile, face_count = _multi_face_pool(session)
-            item["face_profile"] = profile
-            item["face_count"] = face_count
-            account_face_profile = str(session.get("face_profile") or "")
-            plan_face_paths = list(face_profiles.paths_for(profile)) if profile else []
-            bound = str(session.get("bound_ra_name") or "").strip()
-            custom_distance = int(session.get("distance_m") or 0)
-            item["distance_m"] = custom_distance if 1 <= custom_distance <= 5000 else int(req.target_distance)
-            if area_mode == "random" and not bound:
-                # 每次预检都重新随机抽一个具体跑区，不再把全部候选混在一起返回。
-                area = _pick_multi_area(areas, wanted_area, "random", item["school_code"])
-                if not area:
-                    raise AppError("该账号没有可用跑区，请先切换账号刷新跑区")
-                name = str(area.get("raName") or "").strip()
-                files = _multi_track_files(item["school_code"], name)
-                item["ra_name"] = name
-                item["track_count"] = len(files)
-                plan_tracks = [str(x) for x in files]
-                if not files:
-                    raise AppError("没有任何跑区勾选了轨迹，请先在「选择轨迹」里勾选")
-                if str(area.get("runFaceStatus") or "") == "Y" and face_count <= 0:
-                    raise AppError("跑区需要刷脸，但账号没有可用的人脸照片")
-            else:
-                area = _pick_multi_area(areas, bound or wanted_area, "single")
-                name = str(area.get("raName") or "").strip()
-                files = _multi_track_files(item["school_code"], name)
-                item["ra_name"] = name
-                item["track_count"] = len(files)
-                plan_tracks = [str(x) for x in files]
-                if not files:
-                    raise AppError(f"跑区没有轨迹文件：{name}")
-                if str(area.get("runFaceStatus") or "") == "Y" and face_count <= 0:
-                    raise AppError("跑区需要刷脸，但账号没有可用的人脸照片")
-            item["ok"] = True
-        except Exception as e:  # noqa: BLE001 - 单账号失败不影响其他账号
-            item["ok"] = False
-            item["error"] = getattr(e, "detail", None) or str(e)
-        items.append(item)
-        plan_items[account_id] = {
-            "ok": bool(item["ok"]), "error": item.get("error", ""),
-            "user": item["user"], "school_code": item["school_code"],
-            "bound_ra_name": bound, "account_face_profile": account_face_profile,
-            "face_profile": item["face_profile"], "face_paths": plan_face_paths,
-            "ra_name": item["ra_name"], "track_files": plan_tracks,
-            "target_distance": int(item.get("distance_m") or req.target_distance),
-        }
-    plan_id = uuid.uuid4().hex
-    _MULTI_PLANS[plan_id] = {
-        "ts": time.monotonic(), "ids": list(ids),
-        "target_distance": int(req.target_distance),
-        "area_mode": area_mode, "items": plan_items,
-    }
-    return {"items": items, "total": len(items), "ok": sum(1 for x in items if x["ok"]),
-            "plan_id": plan_id}
 
 
-async def api_multi_run(req: MultiRunRequest):
-    """主页「开始跑步」：一次拉起多个已启用账号，账号之间按随机错峰区间错开。
-
-    - 每个账号用自己的 token / 设备身份 / 跑区，不依赖当前界面单例；
-    - 单跑区严格匹配，没有就报错；随机跑区只抽有轨迹的跑区；
-    - 某个账号失败只记录该条错误，不影响其他账号；
-    - 慢速/快速都先创建任务并返回 task_id，由界面轮询；快速任务只是单个任务执行快。
-    """
-    if not 1 <= int(req.target_distance) <= 5000:
-        raise AppError("target_distance 需在 1~5000 米之间")
-    ids: list[str] = []
-    for raw in req.ids:
-        account_id = str(raw).strip()
-        if account_id and account_id not in ids:
-            ids.append(account_id)
-    if not ids:
-        raise AppError("没有指定要一起跑的账号")
-    if len(ids) > 20:
-        raise AppError("一次最多同时跑 20 个账号")
-    enabled_ids = {str(a.get("id")) for a in accounts.list_accounts() if a.get("enabled", True)}
-    dropped = [x for x in ids if x not in enabled_ids]
-    if dropped:
-        logger.info("[multi_run] 跳过已停用/不存在的账号：%s", dropped)
-        ids = [x for x in ids if x in enabled_ids]
-    if not ids:
-        raise AppError("没有已启用的账号可跑")
-
-    distance_overrides: dict[str, int] = {}
-    try:
-        for account_id, value in (req.distance_overrides or {}).items():
-            distance = int(value)
-            if not 1 <= distance <= 5000:
-                raise ValueError
-            distance_overrides[str(account_id)] = distance
-    except (TypeError, ValueError):
-        raise AppError("distance_overrides 必须是 1~5000 米的账号距离表") from None
-    start_delays: dict[str, float] = {}
-    try:
-        for account_id, value in (req.start_delays_s or {}).items():
-            delay = float(value)
-            if not 0 <= delay <= 86400:
-                raise ValueError
-            start_delays[str(account_id)] = delay
-    except (TypeError, ValueError):
-        raise AppError("start_delays_s 必须是 0~86400 秒的账号延迟表") from None
-
-    if req.gap_seconds is not None:
-        gap = max(0.0, min(3600.0, float(req.gap_seconds)))
-        gap_min = gap_max = float(round(gap))
-    else:
-        gap_min, gap_max = sorted((
-            max(0.0, min(3600.0, float(req.gap_min_seconds if req.gap_min_seconds is not None else 10))),
-            max(0.0, min(3600.0, float(req.gap_max_seconds if req.gap_max_seconds is not None else 30))),
-        ))
-        gap = None
-    area_mode = str(req.area_mode or "single").strip().lower()
-    if area_mode not in ("single", "random"):
-        raise AppError("area_mode 只能是 single 或 random")
-    gap = float(gap) if gap is not None else float(random.randint(int(round(gap_min)), int(round(gap_max))))
-    if start_delays:
-        logger.info("[multi_run] 使用指定起始延迟（秒）：%s",
-                    {k: round(v, 1) for k, v in start_delays.items()})
-    else:
-        logger.info("[multi_run] 错峰区间=%.0f~%.0fs（每账号独立随机，首个间隔 %.0fs）跑区策略=%s",
-                    gap_min, gap_max, gap, "随机" if area_mode == "random" else "单跑区")
-    wanted_area = (req.ra_name or "").strip()
-    plan = None
-    plan_token = str(req.plan_id or "").strip()
-    if plan_token:
-        _prune_multi_plans()
-        plan = _MULTI_PLANS.get(plan_token)
-        if not plan:
-            raise AppError("预检计划已过期或不存在，请重新预检")
-        if set(plan.get("ids") or []) != set(ids):
-            raise AppError("预检计划与当前账号不一致，请重新预检")
-        if int(plan.get("target_distance") or 0) != int(req.target_distance):
-            raise AppError("预检计划与当前目标距离不一致，请重新预检")
-        if str(plan.get("area_mode") or "") != area_mode:
-            raise AppError("预检计划与当前跑区模式不一致，请重新预检")
-        _MULTI_PLANS.pop(plan_token, None)
-    items: list[dict] = []
-
-    for idx, account_id in enumerate(ids):
-        item = {
-            "id": account_id, "user": "", "school_code": "", "ra_name": "",
-            "ok": False, "task_id": None, "result": None, "error": "",
-        }
-        try:
-            session = accounts.get_session(account_id)
-            item["user"] = str(session.get("user") or "")
-            item["school_code"] = str(session.get("school_code") or "")
-            areas = session.get("run_areas") or []
-            bound = str(session.get("bound_ra_name") or "").strip()
-            plan_item = plan["items"].get(account_id) if plan else None
-            plan_tracks = None
-            plan_face_paths = None
-            if plan:
-                if not plan_item:
-                    raise AppError("预检计划不包含该账号，请重新预检")
-                if not plan_item.get("ok"):
-                    raise AppError("预检未通过：" + str(plan_item.get("error") or "未知错误"))
-                if (str(session.get("user") or "") != str(plan_item.get("user") or "")
-                        or str(session.get("school_code") or "") != str(plan_item.get("school_code") or "")):
-                    raise AppError("账号会话已变化，请重新预检")
-                if bound != str(plan_item.get("bound_ra_name") or ""):
-                    raise AppError("账号跑区绑定已变化，请重新预检")
-                if str(session.get("face_profile") or "") != str(plan_item.get("account_face_profile") or ""):
-                    raise AppError("账号人脸绑定已变化，请重新预检")
-                ra_name = str(plan_item.get("ra_name") or "")
-                area = next((a for a in areas if isinstance(a, dict)
-                             and str(a.get("raName") or "").strip() == ra_name), None)
-                if not area:
-                    raise AppError("预检跑区已不存在，请重新预检")
-                plan_tracks = [str(x) for x in (plan_item.get("track_files") or []) if str(x).strip()]
-                plan_face_paths = [str(x) for x in (plan_item.get("face_paths") or [])]
-                target_distance = int(plan_item.get("target_distance") or req.target_distance)
-            else:
-                if bound:
-                    area = next((a for a in areas if isinstance(a, dict)
-                                 and str(a.get("raName") or "").strip() == bound), None)
-                    if not area:
-                        raise AppError(f"账号绑定的跑区「{bound}」已不存在，请在多账号管理里重新选择")
-                else:
-                    area = _pick_multi_area(areas, wanted_area, area_mode, item["school_code"])
-                if not area:
-                    raise AppError("该账号没有可用跑区，请先切换账号刷新跑区")
-                ra_name = str(area.get("raName") or (bound or wanted_area))
-                custom_distance = int(session.get("distance_m") or 0)
-                target_distance = custom_distance if 1 <= custom_distance <= 5000 else int(req.target_distance)
-            if account_id in distance_overrides:
-                target_distance = distance_overrides[account_id]
-            item["ra_name"] = ra_name
-            item["target_distance"] = target_distance
-            school_options = load_run_options(item["school_code"])
-            item["_gap_min"] = float(school_options.get("multi_gap_min_seconds") or 10)
-            item["_gap_max"] = float(school_options.get("multi_gap_max_seconds") or 30)
-            item["_req"] = YunRunRequest(
-                user=item["user"],
-                school_code=item["school_code"],
-                uuid=str(session.get("uuid") or ""),
-                device_name=str(session.get("device_name") or ""),
-                token=str(session.get("token") or ""),
-                target_distance=target_distance,
-                ra_name=ra_name,
-                fast=bool(req.fast),
-                pace_range_min_per_km=tuple(school_options["pace_range_min_per_km"]),
-                cadence_range_spm=tuple(school_options["cadence_range_spm"]),
-                stride_range_m=tuple(school_options["stride_range_m"]),
-                style=dict(school_options["style"]),
-                face_profile=(str(plan_item.get("face_profile") or "") if plan else str(session.get("face_profile") or "")),
-                # 预检计划锁定了轨迹/人脸；没有预检时才按当前勾选。
-                track_files=(plan_tracks or None) if plan else (
-                    ([str(n).strip() for n in req.track_files if str(n).strip()] or None)
-                    if area_mode == "single" and not bound else None
-                ),
-                fixed_track_files=bool(plan),
-                planned_face_paths=plan_face_paths if plan else None,
-                vary_metrics=bool(req.vary_metrics),
-                metric_slot=idx,
-                metric_total=len(ids),
-                # 车道偏移：按序号在 0 两侧**对称**排开，单跑是 0
-                lane_m=_batch_lane_offset(idx, len(ids)),
-                # 这个账号导过真机回放就用它（临时数据，内存里没有就当没开）
-                use_replay=bool(req.replay) and bool(
-                    replay_points_for(item["school_code"], item["user"])),
-            )
-        except Exception as e:  # noqa: BLE001 - 单账号失败不拖累整组
-            item["error"] = getattr(e, "detail", None) or str(e)
-            logger.warning("[multi_run] 账号 %s 准备失败：%s", account_id, item["error"])
-        items.append(item)
-
-    valid = [it for it in items if it.get("_req") is not None]
-    if valid:
-        # 快速/慢速都先创建后台任务并设置延迟，立即把 task_id 交给前端轮询；
-        # 快速任务只是单个任务执行得快，不再阻塞整个批次。
-        if start_delays:
-            # 定时起始窗口：调度器给每个账号算好了绝对延迟，不再叠加 gap_*。
-            for it in valid:
-                it["_req"].defer = bool(req.fast)
-                it["_req"].refresh_account_token = True
-                it["_req"].start_delay_s = float(start_delays.get(str(it["id"]), 0.0))
-        else:
-            elapsed = 0.0
-            for delay_idx, it in enumerate(valid):
-                it["_req"].defer = bool(req.fast)
-                it["_req"].refresh_account_token = True
-                # 每个账号独立抽一个间隔，再累计到当前账号。
-                if delay_idx == 0:
-                    interval = 0.0
-                else:
-                    # gap_seconds 显式固定时保持兼容；区间模式下按该账号学校的参数独立抽样。
-                    if req.gap_seconds is not None:
-                        interval = float(gap)
-                    else:
-                        lo = max(0, min(3600, int(round(float(it.get("_gap_min") or gap_min)))))
-                        hi = max(0, min(3600, int(round(float(it.get("_gap_max") or gap_max)))))
-                        if lo > hi:
-                            lo, hi = hi, lo
-                        interval = float(random.randint(lo, hi))
-                elapsed += interval
-                it["_req"].start_delay_s = elapsed
-        for it in valid:
-            try:
-                result = await api_yun_run(it["_req"])
-                task_id = (result or {}).get("task_id") if isinstance(result, dict) else ""
-                if not task_id:
-                    raise AppError("后台没有返回任务号")
-                it["ok"] = True
-                it["task_id"] = task_id
-                logger.info(
-                    "[multi_run] %s 任务已创建 task=%s 跑区=%s 延迟=%.0fs 模式=%s",
-                    it.get("user") or it["id"], task_id, it.get("ra_name"),
-                    it["_req"].start_delay_s, "快速" if req.fast else "慢速",
-                )
-            except Exception as e:  # noqa: BLE001
-                it["ok"] = False
-                it["error"] = getattr(e, "detail", None) or str(e)
-                logger.warning("[multi_run] %s 启动失败：%s", it.get("user") or it["id"], it["error"])
-
-    for it in items:
-        it.pop("_req", None)
-        it.pop("_gap_min", None)
-        it.pop("_gap_max", None)
-    return {
-        "ok": any(it["ok"] for it in items),
-        "fast": bool(req.fast),
-        "gap_seconds": gap,
-        "gap_min_seconds": gap_min,
-        "gap_max_seconds": gap_max,
-        "items": items,
-    }
 
 
 async def api_get_task(task_id: str):
@@ -2265,8 +1574,6 @@ DEFAULT_RUN_OPTIONS: dict = {
     "pace_range_min_per_km": [6.8, 8.2],     # 配速区间 min/km
     "cadence_range_spm": [132.0, 150.0],     # 步频区间 spm
     "stride_range_m": [0.92, 1.02],          # 步幅区间 米（与 track_gen 默认一致）
-    "multi_gap_min_seconds": 10,             # 多账号同步跑错峰区间（0~3600 秒，可改）
-    "multi_gap_max_seconds": 30,
     "style": dict(FACTORY_STYLE),
 }
 
@@ -2326,18 +1633,6 @@ def _normalize_run_options(raw) -> dict:
         style = normalize_style(merged_style)
     except (TypeError, ValueError) as e:
         raise AppError(f"拟真参数不合法：{e}")
-    try:
-        multi_gap_min = int(float(str(raw.get("multi_gap_min_seconds", 10)).strip()))
-    except (TypeError, ValueError):
-        multi_gap_min = 10
-    try:
-        multi_gap_max = int(float(str(raw.get("multi_gap_max_seconds", 30)).strip()))
-    except (TypeError, ValueError):
-        multi_gap_max = 30
-    multi_gap_min = max(0, min(3600, multi_gap_min))
-    multi_gap_max = max(0, min(3600, multi_gap_max))
-    if multi_gap_min > multi_gap_max:
-        multi_gap_min, multi_gap_max = multi_gap_max, multi_gap_min
     return {
         "pace_range_min_per_km": _clamp_pair("pace_range_min_per_km", raw.get("pace_range_min_per_km"),
                                             DEFAULT_RUN_OPTIONS["pace_range_min_per_km"]),
@@ -2345,8 +1640,6 @@ def _normalize_run_options(raw) -> dict:
                                          DEFAULT_RUN_OPTIONS["cadence_range_spm"]),
         "stride_range_m": _clamp_pair("stride_range_m", raw.get("stride_range_m"),
                                       DEFAULT_RUN_OPTIONS["stride_range_m"]),
-        "multi_gap_min_seconds": multi_gap_min,
-        "multi_gap_max_seconds": multi_gap_max,
         "style": style,
     }
 
@@ -2465,11 +1758,10 @@ def save_run_options(raw, school_code: str = "") -> dict:
     path = _school_options_path(school_code) if str(school_code or "").strip() else RUN_OPTIONS_PATH
     _write_run_options(options, path)
     logger.info(
-        "[run_options] 已保存 school=%s 配速=%s 步频=%s 步幅=%s 多账号错峰=%s~%ss 风格=%s",
+        "[run_options] 已保存 school=%s 配速=%s 步频=%s 步幅=%s 风格=%s",
         school_code or "global",
         options["pace_range_min_per_km"], options["cadence_range_spm"],
-        options["stride_range_m"], options["multi_gap_min_seconds"],
-        options["multi_gap_max_seconds"], options["style"],
+        options["stride_range_m"], options["style"],
     )
     return options
 

@@ -958,7 +958,7 @@ def make_route_field(style: Optional[Dict[str, Any]], rng: random.Random,
         })
     return {"waves": waves, "lat0": lat0, "scale": scale, "corner": None, "width": None,
             "lap_length": max(1.0, float(lap_length_m)),
-            # 多账号同跑时的"车道"偏移（米，沿法向）；单账号为 0
+            # 沿跑道法向的车道偏移（米）；默认 0
             "lane_m": float(lane_m),
             # 由 fit_field_scale 按"本次要跑的里程"算出来填进来：整场均值对中
             "center_m": 0.0}
@@ -2898,7 +2898,7 @@ def generate_track_points(
     fence: Any = None,
     variant_key: str = "",
     track_files: Optional[List[str]] = None,   # 界面勾选的轨迹（空 = 无可用轨迹）
-    lane_m: float = 0.0,        # 多账号同跑时的车道偏移（沿法向，米）；单跑保持 0
+    lane_m: float = 0.0,        # 沿跑道法向的车道偏移（米）；默认 0
     replay_points: Optional[List[dict]] = None,   # 真机回放：临时点集，不走文件、不入轨迹池
 ) -> List[TrackPoint]:
     if point_interval_s != DEFAULT_POINT_INTERVAL_S:
@@ -2969,7 +2969,7 @@ def generate_track_points(
             else random_seed ^ 0x5DEECE66D
         )
         variation_rng = random.Random(variation_seed)
-        # 车道由调用方显式给（多账号批量时按序号对称排开），单跑就是 0。
+        # 车道由调用方显式给，默认 0。
         # 以前是拿账号哈希算一条**固定**车道——那本身就是"整场单向偏 1 米"，
         # 单账号跑出来永远是同一个方向，正是"单边偏移"的来源之一。
         lane_offset = float(lane_m)
@@ -3630,7 +3630,7 @@ def generate_run_data(
     fence: Any = None,
     variant_key: str = "",
     track_files: Optional[List[str]] = None,   # 界面勾选的轨迹；空 = 无可用轨迹
-    lane_m: float = 0.0,        # 多账号同跑时的车道偏移（沿法向，米）
+    lane_m: float = 0.0,        # 沿跑道法向的车道偏移（米）；默认 0
     replay_points: Optional[List[dict]] = None,   # 真机回放：临时点集
 ) -> List[RunSplitPayload]:
     if not json_dir:

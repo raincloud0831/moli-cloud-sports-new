@@ -191,9 +191,8 @@ async def validate(request: ValidateRequest) -> dict[str, Any]:
 async def upload(request: UploadRequest) -> dict[str, Any]:
     """保存轨迹。
 
-    `CURRENT` 是进程级单槽（只有 school_code + run_areas）。多账号来回切换时它可能还
-    指着上一个账号，于是"A 账号画的轨迹写进 B 账号的学校目录"。所以这里优先用请求里
-    带的 school_code（界面当前会话），只有没带才回退 CURRENT。
+    `CURRENT` 是进程级单槽（只有 school_code + run_areas）。重新登录不同账号时它可能还
+    指着上一份会话，所以这里优先用请求里带的 school_code（界面当前会话），只有没带才回退 CURRENT。
     """
     session = current_session()
     checked = validate_track(session, request.run_area_index, request.points, request.route_type)
@@ -358,4 +357,3 @@ async def track_select(school_code: str, ra_name: str, files: Any = None) -> dic
     chosen = track_tags.set_selected(school_code, ra_name, [str(f) for f in files], tracks_dir)
     return {"school_code": school_code, "ra_name": ra_name, "selected": chosen,
             "pool": track_tags.pool(tracks_dir)}
-

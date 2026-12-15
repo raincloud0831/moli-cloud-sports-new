@@ -602,7 +602,7 @@ async def yun_run(
     face_image_path: Optional[str] = None,
     face_image_paths: Optional[List[str]] = None,
     track_files: Optional[List[str]] = None,   # 界面勾选的轨迹；空 = 该跑区全部
-    lane_m: float = 0.0,                       # 多账号同跑时的车道偏移（沿法向，米）
+    lane_m: float = 0.0,                       # 沿法向的车道偏移（米）；默认 0
     replay_points: Optional[List[dict]] = None,   # 真机回放：临时点集（不落盘、不进轨迹池）
     school_id: Optional[str] = None,             # 平台 schoolId；重号学校由上层解析后传入
 ) -> dict | None:

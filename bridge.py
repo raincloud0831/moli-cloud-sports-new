@@ -334,7 +334,6 @@ class Bridge:
         d = self._call(api.login(req), timeout=180)
         if isinstance(d, dict) and d.get("token"):
             accounts.remember_session(d, req.password if req.remember else None)
-            # 停用状态只能由多账号管理中的启用按钮解除；重新登录不自动启用。
             _clear_school_stale(str(d.get("school_code") or req.school_code))
         return d
 
@@ -362,24 +361,6 @@ class Bridge:
             return self._err(f"参数错误: {e}")
         # 快速模式会在调用里同步跑完整场，必须给足时间
         return self._call(services.api_yun_run(req), timeout=1800)
-
-    def multi_preflight(self, payload=None):
-        """批量预检：逐账号检查 token、跑区、人脸和轨迹，不发跑步请求。"""
-        p = self._payload(payload)
-        try:
-            req = services.MultiPreflightRequest(**p)
-        except Exception as e:
-            return self._err(f"参数错误: {e}")
-        return self._call(services.api_multi_preflight(req), timeout=120)
-
-    def multi_run(self, payload=None):
-        """主页「开始跑步」：一次拉起多个已启用账号，后台按几秒错开。"""
-        p = self._payload(payload)
-        try:
-            req = services.MultiRunRequest(**p)
-        except Exception as e:
-            return self._err(f"参数错误: {e}")
-        return self._call(services.api_multi_run(req), timeout=300)
 
     def record_list(self, payload=None):
         """列出我自己的运动记录（用于挑一条来校准）。"""
@@ -418,28 +399,17 @@ class Bridge:
             return self._err(f"参数错误: {e}")
         return self._call(services.api_run_record_detail(req), timeout=120)
 
-    # ── 多账号：会话与可选密码均在 data/accounts.json 中 DPAPI 加密 ──
-    def account_list(self, payload=None):
-        return {"accounts": accounts.list_accounts()}
-
-    def account_switch(self, payload=None):
+    # ── 单个个人账号：会话与可选密码均在 data/accounts.json 中 DPAPI 加密 ──
+    def session_restore(self, payload=None):
+        """用本机保存的当前账号恢复登录态；公开版不会保存第二个账号。"""
         p = self._payload(payload)
         try:
-            key = str(p.get("id") or "")
-            if not key and p.get("user") and p.get("school_code"):
-                key = accounts.account_id({
-                    "user": str(p.get("user") or ""),
-                    "school_code": str(p.get("school_code") or ""),
-                })
-            if not key:
-                key = str(p.get("user") or "")
-            session = accounts.get_session(key)
-            if not session.get("enabled", True):
-                return self._err("该账号已停用，请先在多账号管理里启用")
-            password = session.get("password") or accounts.get_password(key)
+            session = accounts.restore(
+                user=str(p.get("user") or "").strip(),
+                school_code=str(p.get("school_code") or "").strip(),
+            )
+            password = accounts.get_password() or ""
             if password:
-                # 切换账号优先用本机保存的账号密码重新登录，拿新 token。
-                # 旧 token 可能过期或被平台挤掉，不能作为切换依据。
                 d = self._call(api.login(api.LoginRequest(
                     user=session["user"], password=password,
                     school_code=session["school_code"],
@@ -447,128 +417,35 @@ class Bridge:
                     remember=True,
                 )), timeout=180)
             else:
-                # 兼容没有保存密码的旧账号：只能尝试原 token 接管。
                 d = self._call(api.login(api.LoginRequest(
                     user=session["user"], school_code=session["school_code"],
                     token=session["token"], uuid=session["uuid"],
                     device_name=session["device_name"],
                 )), timeout=120)
-            if isinstance(d, dict) and d.get("__error"):
-                return d
-            # 刷新后的 token/跑区立即回写账号库，避免下次换回旧会话
-            accounts.remember_session(d, password)
+            if not isinstance(d, dict) or d.get("__error"):
+                return d if isinstance(d, dict) else self._err("恢复本机登录态失败")
+            accounts.remember_session(d, password or None)
             if password:
-                secure = services.secure_store.save(d["user"], d["school_code"], password)
-                d["credentials"] = secure
-            _clear_school_stale(d["school_code"])
-            # 同一账号的登录态和人脸绑定必须一起切换；前端据此同步界面方案。
-            bound = accounts.get_session(key).get("face_profile") or ""
-            available = {str(row.get("name") or "") for row in face_profiles.status().get("profiles", [])}
-            if bound and bound not in available:
-                accounts.set_face_profile(key, "")
-                bound = ""
-            if bound:
-                face_profiles.select_profile(bound)
-            d["face_profile"] = bound
+                d["credentials"] = services.secure_store.save(
+                    d["user"], d["school_code"], password,
+                )
+            _clear_school_stale(str(d.get("school_code") or ""))
             return d
         except (ValueError, OSError) as e:
             return self._err(str(e))
-        except Exception as e:
-            return self._err(f"切换账号失败：{e}")
+        except Exception as e:  # noqa: BLE001
+            return self._err(f"恢复本机登录态失败：{e}")
 
-    def account_delete(self, payload=None):
-        """删掉本机账号记录。
-
-        以前这里引用了不存在的 `current`（NameError）：账号已经从账号库删掉了，
-        但凭据没清、界面还收到一条"删除失败"——看起来像没删，实际删了一半。
-        现在改成用界面传来的 user/school_code 与当前会话比对。
-        """
-        p = self._payload(payload)
+    def logout(self, payload=None):
+        """退出当前账号，并清掉本机会话与自动重登凭据。"""
         try:
-            key = str(p.get("id") or p.get("user") or "")
-            old = accounts.get_session(key)
-            cancelled = 0
-            try:
-                cancelled = services.cancel_tasks_for_accounts([accounts.account_id(old)])
-            except Exception:      # noqa: BLE001 - 取消任务失败不能挡住删账号
-                services.logger.exception("[account] 删除前取消任务失败：%s", key)
-            result = accounts.remove(key)
-            result["cancelled_tasks"] = cancelled
-            active_user = str(p.get("active_user") or "").strip()
-            active_code = str(p.get("active_school_code") or _SESSION_CODE or "").strip()
-            if (active_user
-                    and old.get("user") == active_user
-                    and old.get("school_code") == active_code):
-                services.secure_store.clear()
-                result["logged_out"] = True
-            return result
-        except ValueError as e:
-            return self._err(str(e))
-        except Exception as e:  # noqa: BLE001 - 删号失败要把真实原因给界面
-            return self._err(f"删除账号失败：{e}")
-
-    def account_face_bind(self, payload=None):
-        """账号绑定人脸方案；profile 为空表示解绑。"""
-        p = self._payload(payload)
-        key = str(p.get("id") or p.get("user") or "")
-        profile = str(p.get("profile") or "").strip()
-        try:
-            if profile:
-                names = {str(row.get("name") or "") for row in face_profiles.status().get("profiles", [])}
-                if profile not in names:
-                    raise ValueError("人脸方案不存在")
-            accounts.set_face_profile(key, profile)
-            return {"ok": True, "accounts": accounts.list_accounts()}
-        except (ValueError, OSError) as e:
-            return self._err(str(e))
-
-    def account_run_config(self, payload=None):
-        """账号级跑区 + 单次距离：空跑区/0 距离表示跟随批量设置。"""
-        p = self._payload(payload)
-        try:
-            accounts.set_run_config(
-                str(p.get("id") or ""),
-                str(p.get("ra_name") or ""),
-                int(p.get("distance_m") or 0),
-            )
-            return {"ok": True, "accounts": accounts.list_accounts()}
-        except (OSError, ValueError) as e:
-            return self._err(str(e))
-
-    def account_sync_save(self, payload=None):
-        """保存多账号同步跑的勾选集合。"""
-        p = self._payload(payload)
-        ids = p.get("ids")
-        if not isinstance(ids, list):
-            return self._err("ids 必须是数组")
-        try:
-            selected = accounts.set_selected([str(x) for x in ids if str(x)])
-            return {"ok": True, "selected": selected, "accounts": accounts.list_accounts()}
-        except (OSError, ValueError) as e:
-            return self._err(str(e))
-
-    def account_set_enabled(self, payload=None):
-        """启用 / 停用账号：启用态才是批量任务和主页切换的唯一门槛。"""
-        p = self._payload(payload)
-        ids = p.get("ids")
-        if not isinstance(ids, list):
-            ids = [p.get("id")] if p.get("id") else []
-        ids = [str(x) for x in ids if str(x)]
-        if not ids:
-            return self._err("没有指定账号")
-        enabled = bool(p.get("enabled"))
-        try:
-            accounts.set_enabled(ids, enabled)
-            if not enabled:
-                services.cancel_tasks_for_accounts(ids)
-            return {"ok": True, "enabled": enabled, "accounts": accounts.list_accounts()}
-        except (OSError, ValueError) as e:
-            return self._err(str(e))
-
-    def daily_run_all(self, payload=None):
-        """所有已启用账号的今日是否已跑（服务器优先，本机标记兜底）。"""
-        p = self._payload(payload)
-        return self._call(services.api_daily_run_all(bool(p.get("force"))), timeout=150)
+            self._call(services.cancel_running_tasks(), timeout=15)
+            accounts.clear()
+            services.secure_store.clear()
+            _clear_school_stale("")
+            return {"ok": True}
+        except Exception as e:  # noqa: BLE001
+            return self._err(f"退出登录失败：{e}")
 
     def replay_state(self, payload=None):
         """查询当前账号内存里的真机回放状态；客户端重启后用于清掉本地残留标记。"""
@@ -582,11 +459,6 @@ class Bridge:
             return self._err(f"参数错误: {e}")
         return self._call(services.api_replay_state(req), timeout=20)
 
-    def account_goals(self, payload=None):
-        """已启用账号的学期目标达标情况（服务器学期目标）。"""
-        p = self._payload(payload)
-        return self._call(services.api_account_goals(bool(p.get("force"))), timeout=180)
-
     # ── 界面报错回流：JS 异常写进 app.log，方便定位"点一下就空白"这类问题 ──
     def js_error(self, payload=None):
         p = self._payload(payload)
@@ -595,7 +467,7 @@ class Bridge:
             services.logger.warning("[ui] %s（%s）", message, str(p.get("href") or "-")[:60])
         return {"ok": True}
 
-    # ── 全局人脸方案：切换账号不重置，方案名可自定义 ──
+    # ── 全局人脸方案：方案名可自定义，跑步使用当前方案 ──
     def daily_run(self, payload=None):
         """今日是否已跑：拉服务器本学期记录按日期判定，断网才退回本机标记。"""
         p = self._payload(payload)
@@ -618,14 +490,7 @@ class Bridge:
         return self._call(services.api_daily_run(req), timeout=60)
 
     def face_profiles_status(self, payload=None):
-        data = face_profiles.status()
-        # 方案已被删除时清理所有账号上的悬空绑定，避免误用全局当前方案。
-        names = {str(row.get("name") or "") for row in data.get("profiles", [])}
-        for row in accounts.list_accounts():
-            bound = str(row.get("face_profile") or "").strip()
-            if bound and bound not in names:
-                accounts.set_face_profile(row["id"], "")
-        return data
+        return face_profiles.status()
 
     def face_profile_add(self, payload=None):
         try:
@@ -642,18 +507,14 @@ class Bridge:
     def face_profile_rename(self, payload=None):
         p = self._payload(payload)
         try:
-            data = face_profiles.rename_profile(p.get("old"), p.get("new"))
-            accounts.rename_face_profile(str(p.get("old") or ""), str(p.get("new") or ""))
-            return data
+            return face_profiles.rename_profile(p.get("old"), p.get("new"))
         except (ValueError, OSError) as e:
             return self._err(str(e))
 
     def face_profile_delete(self, payload=None):
         name = self._payload(payload).get("name")
         try:
-            data = face_profiles.remove_profile(name)
-            accounts.clear_face_profile(str(name or ""))
-            return data
+            return face_profiles.remove_profile(name)
         except (ValueError, OSError) as e:
             return self._err(str(e))
 
@@ -918,8 +779,7 @@ class Bridge:
         p = self._payload(payload)
         if not p.get("token"):
             try:
-                stored = accounts.get_session(str(p.get("id") or p.get("user") or ""))
-                p.update(stored)
+                p.update(accounts.get_session())
             except ValueError:
                 pass
         code = str(p.get("school_code", ""))
