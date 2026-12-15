@@ -26,7 +26,7 @@ CURRENT: dict[str, Any] | None = None
 
 
 async def startup() -> None:
-    """应用启动：加载学校缓存并初始化业务层。"""
+    """应用启动：加载学校缓存。"""
     await services.startup()
 
 
@@ -42,7 +42,7 @@ class LoginRequest(BaseModel):
     uuid: str | None = Field(default=None, max_length=128)
     device_name: str | None = Field(default=None, max_length=256)
     token: str | None = Field(default=None, max_length=512)
-    remember: bool = False          # 本机加密保存密码，供计划任务自动重登
+    remember: bool = False          # 本机加密保存密码，供自动重登
 
 
 class TrackPoint(BaseModel):
@@ -358,5 +358,4 @@ async def track_select(school_code: str, ra_name: str, files: Any = None) -> dic
     chosen = track_tags.set_selected(school_code, ra_name, [str(f) for f in files], tracks_dir)
     return {"school_code": school_code, "ra_name": ra_name, "selected": chosen,
             "pool": track_tags.pool(tracks_dir)}
-
 

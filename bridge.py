@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import concurrent.futures
 import json
+import os
 import re
+import shlex
+import subprocess
+import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import accounts
@@ -17,12 +23,131 @@ import exporter
 import face_check
 import face_profiles
 import services
+import secure_store
 import takeover
 import upstream
 from services import AppError
 
 FACES_DIR = Path(__file__).resolve().parent / "data" / "faces"
 LOG_DIR = Path(__file__).resolve().parent / "logs"
+ROOT_DIR = Path(__file__).resolve().parent
+CLI_SCRIPT = ROOT_DIR / "cli.py"
+CLI_SESSION_PATH = ROOT_DIR / "data" / "cli_session.json"
+
+_CLI_JOBS: dict[str, dict] = {}
+_CLI_LOCK = threading.Lock()
+_CLI_MAX_OUTPUT = 512 * 1024
+
+
+def _cli_python() -> str:
+    """优先用同目录的 python.exe；它配合 CREATE_NO_WINDOW 可以正常走管道。"""
+    exe = Path(sys.executable)
+    if os.name == "nt":
+        candidate = exe.with_name("python.exe")
+        if candidate.is_file():
+            return str(candidate)
+    return str(exe)
+
+
+def _split_cli_args(line: str) -> list[str]:
+    """在 Windows 上不用 POSIX 规则，避免把 C:\\path 里的反斜杠吃掉。"""
+    if os.name == "nt":
+        parts = shlex.split(line, posix=False)
+        out = []
+        for part in parts:
+            if len(part) >= 2 and part[0] == part[-1] and part[0] in "\"'":
+                part = part[1:-1]
+            out.append(part)
+        return out
+    return shlex.split(line)
+
+
+def _extract_login_secrets(tokens: list[str]) -> tuple[list[str], dict[str, str]]:
+    """把命令行中的密码/token 摘出来，改走 stdin 传给 CLI。"""
+    out: list[str] = []
+    secrets: dict[str, str] = {}
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        key = ""
+        value = ""
+        if token in ("--password", "--token"):
+            key = token[2:]
+            if i + 1 >= len(tokens):
+                raise ValueError(f"{token} 缺少值")
+            value = tokens[i + 1]
+            i += 2
+        elif token.startswith("--password=") or token.startswith("--token="):
+            key, value = token[2:].split("=", 1)
+            i += 1
+        else:
+            out.append(token)
+            i += 1
+            continue
+        secrets[key] = value
+    return out, secrets
+
+
+def _cli_reader(job_id: str) -> None:
+    job = _CLI_JOBS.get(job_id)
+    if job is None:
+        return
+    proc = job["proc"]
+    try:
+        stream = proc.stdout
+        if stream is not None:
+            for line in stream:
+                with _CLI_LOCK:
+                    if job.get("done"):
+                        break
+                    job["output"] += line
+                    if len(job["output"]) > _CLI_MAX_OUTPUT:
+                        job["output"] = job["output"][-_CLI_MAX_OUTPUT:]
+                        job["truncated"] = True
+    except Exception as e:  # noqa: BLE001 - 子进程输出断了也要把任务收尾
+        with _CLI_LOCK:
+            job["output"] += f"\n[读取命令输出失败：{e}]\n"
+    finally:
+        try:
+            code = proc.wait()
+        except Exception:  # noqa: BLE001
+            code = -1
+        with _CLI_LOCK:
+            job["done"] = True
+            job["code"] = code
+            job["finished"] = time.time()
+
+
+def _prune_cli_jobs() -> None:
+    now = time.time()
+    with _CLI_LOCK:
+        for job_id, job in list(_CLI_JOBS.items()):
+            if job.get("done") and now - float(job.get("finished") or now) > 600:
+                _CLI_JOBS.pop(job_id, None)
+        if len(_CLI_JOBS) <= 50:
+            return
+        finished = sorted(
+            (job.get("finished") or 0, job_id) for job_id, job in _CLI_JOBS.items()
+            if job.get("done")
+        )
+        for _, job_id in finished[:len(_CLI_JOBS) - 50]:
+            _CLI_JOBS.pop(job_id, None)
+
+
+def _stop_cli_jobs() -> None:
+    """退出主程序时把仍在跑的嵌入式 CLI 子进程一并收掉。"""
+    with _CLI_LOCK:
+        jobs = list(_CLI_JOBS.values())
+    for job in jobs:
+        proc = job.get("proc")
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+
+atexit.register(_stop_cli_jobs)
 
 VERSION_BASELINE: str = upstream.VERSION
 _VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
@@ -209,6 +334,7 @@ class Bridge:
         d = self._call(api.login(req), timeout=180)
         if isinstance(d, dict) and d.get("token"):
             accounts.remember_session(d, req.password if req.remember else None)
+            # 停用状态只能由多账号管理中的启用按钮解除；重新登录不自动启用。
             _clear_school_stale(str(d.get("school_code") or req.school_code))
         return d
 
@@ -247,7 +373,7 @@ class Bridge:
         return self._call(services.api_multi_preflight(req), timeout=120)
 
     def multi_run(self, payload=None):
-        """主页「开始跑步」：一次拉起多个已勾选账号，后台按几秒错开。"""
+        """主页「开始跑步」：一次拉起多个已启用账号，后台按几秒错开。"""
         p = self._payload(payload)
         try:
             req = services.MultiRunRequest(**p)
@@ -281,6 +407,9 @@ class Bridge:
         p = self._payload(payload)
         return self._call(services.api_get_task(str(p.get("task_id", ""))), timeout=20)
 
+    def task_list(self, payload=None):
+        return self._call(services.api_task_list(), timeout=20)
+
     def run_record_detail(self, payload=None):
         p = self._payload(payload)
         try:
@@ -296,8 +425,17 @@ class Bridge:
     def account_switch(self, payload=None):
         p = self._payload(payload)
         try:
-            key = str(p.get("id") or p.get("user") or "")
+            key = str(p.get("id") or "")
+            if not key and p.get("user") and p.get("school_code"):
+                key = accounts.account_id({
+                    "user": str(p.get("user") or ""),
+                    "school_code": str(p.get("school_code") or ""),
+                })
+            if not key:
+                key = str(p.get("user") or "")
             session = accounts.get_session(key)
+            if not session.get("enabled", True):
+                return self._err("该账号已停用，请先在多账号管理里启用")
             password = session.get("password") or accounts.get_password(key)
             if password:
                 # 切换账号优先用本机保存的账号密码重新登录，拿新 token。
@@ -349,11 +487,18 @@ class Bridge:
         try:
             key = str(p.get("id") or p.get("user") or "")
             old = accounts.get_session(key)
+            cancelled = 0
+            try:
+                cancelled = services.cancel_tasks_for_accounts([accounts.account_id(old)])
+            except Exception:      # noqa: BLE001 - 取消任务失败不能挡住删账号
+                services.logger.exception("[account] 删除前取消任务失败：%s", key)
             result = accounts.remove(key)
+            result["cancelled_tasks"] = cancelled
             active_user = str(p.get("active_user") or "").strip()
             active_code = str(p.get("active_school_code") or _SESSION_CODE or "").strip()
-            if (old.get("user") == active_user and old.get("school_code") == active_code) or (
-                    not active_user and old.get("school_code") == active_code):
+            if (active_user
+                    and old.get("user") == active_user
+                    and old.get("school_code") == active_code):
                 services.secure_store.clear()
                 result["logged_out"] = True
             return result
@@ -401,6 +546,46 @@ class Bridge:
             return {"ok": True, "selected": selected, "accounts": accounts.list_accounts()}
         except (OSError, ValueError) as e:
             return self._err(str(e))
+
+    def account_set_enabled(self, payload=None):
+        """启用 / 停用账号：启用态才是批量任务和主页切换的唯一门槛。"""
+        p = self._payload(payload)
+        ids = p.get("ids")
+        if not isinstance(ids, list):
+            ids = [p.get("id")] if p.get("id") else []
+        ids = [str(x) for x in ids if str(x)]
+        if not ids:
+            return self._err("没有指定账号")
+        enabled = bool(p.get("enabled"))
+        try:
+            accounts.set_enabled(ids, enabled)
+            if not enabled:
+                services.cancel_tasks_for_accounts(ids)
+            return {"ok": True, "enabled": enabled, "accounts": accounts.list_accounts()}
+        except (OSError, ValueError) as e:
+            return self._err(str(e))
+
+    def daily_run_all(self, payload=None):
+        """所有已启用账号的今日是否已跑（服务器优先，本机标记兜底）。"""
+        p = self._payload(payload)
+        return self._call(services.api_daily_run_all(bool(p.get("force"))), timeout=150)
+
+    def replay_state(self, payload=None):
+        """查询当前账号内存里的真机回放状态；客户端重启后用于清掉本地残留标记。"""
+        p = self._payload(payload)
+        try:
+            req = services.ReplayStateRequest(
+                school_code=str(p.get("school_code") or ""),
+                user=str(p.get("user") or ""),
+            )
+        except Exception as e:  # noqa: BLE001
+            return self._err(f"参数错误: {e}")
+        return self._call(services.api_replay_state(req), timeout=20)
+
+    def account_goals(self, payload=None):
+        """已启用账号的学期目标达标情况（服务器学期目标）。"""
+        p = self._payload(payload)
+        return self._call(services.api_account_goals(bool(p.get("force"))), timeout=180)
 
     # ── 界面报错回流：JS 异常写进 app.log，方便定位"点一下就空白"这类问题 ──
     def js_error(self, payload=None):
@@ -522,7 +707,6 @@ class Bridge:
                 "exports": data / "exports",
                 "tracks": data / "tracks",
                 "faces": FACES_DIR,
-                # 这一版没有定时计划，不再给出一个永远不存在的 plan.json 路径
             }.items()
         }
 
@@ -547,13 +731,172 @@ class Bridge:
         app_log = LOG_DIR / "app.log"
         if not app_log.is_file():
             return {"dir": str(LOG_DIR), "file": "", "lines": [], "files": files,
-                    "total": 0, "message": "还没有日志文件"}
+                    "total": 0, "message": "还没有日志文件",
+                    "offset": None, "id": "", "reset": True}
         try:
-            total = app_log.stat().st_size
+            st = app_log.stat()
+            total = int(st.st_size)
+            file_id = f"{getattr(st, 'st_dev', 0)}:{getattr(st, 'st_ino', 0)}"
+            raw_offset = p.get("offset")
+            offset = None
+            if raw_offset not in (None, ""):
+                try:
+                    offset = int(raw_offset)
+                except (TypeError, ValueError):
+                    offset = None
+            known_id = str(p.get("id") or "")
+            full = (offset is None or offset < 0 or offset > total
+                    or (known_id and known_id != file_id))
+            if full or total - offset > 512 * 1024:
+                return {"dir": str(LOG_DIR), "file": str(app_log), "total": total,
+                        "lines": _read_tail(app_log, want), "files": files, "message": "",
+                        "offset": total, "id": file_id, "reset": True}
+            with app_log.open("rb") as fh:
+                fh.seek(offset)
+                data = fh.read(total - offset)
             return {"dir": str(LOG_DIR), "file": str(app_log), "total": total,
-                    "lines": _read_tail(app_log, want), "files": files, "message": ""}
+                    "lines": data.decode("utf-8", "replace").splitlines(),
+                    "files": files, "message": "", "offset": total,
+                    "id": file_id, "reset": False}
         except OSError as e:
             return self._err(f"读日志失败: {e}")
+
+    # ── 页面底部的 CLI 控制台 ───────────────────────────────────────
+    def cli_exec(self, payload=None):
+        """在隐藏子进程中执行 cli.py；不创建 Windows 控制台窗口。"""
+        p = self._payload(payload)
+        line = str(p.get("line") or "").strip()
+        if not line:
+            return self._err("请输入命令")
+        try:
+            tokens = _split_cli_args(line)
+        except ValueError as e:
+            return self._err(f"命令格式错误：{e}")
+        if not tokens:
+            return self._err("请输入命令")
+        if tokens[0] in ("help", "?"):
+            tokens = ["--help"]
+        secrets = {}
+        if tokens[0] == "login":
+            try:
+                tokens, secrets = _extract_login_secrets(tokens)
+            except ValueError as e:
+                return self._err(f"登录参数错误：{e}")
+            if not any(str(v) for v in secrets.values()):
+                return self._err("嵌入式 CLI 不弹出密码输入；请带 --password 或 --token，或点「用当前账号」同步登录态")
+            tokens.append("--credentials-stdin")
+
+        env = dict(os.environ)
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUNBUFFERED"] = "1"
+        kwargs = {}
+        if os.name == "nt":
+            # Python 子进程本身是控制台程序；不加这个标志会新建一个黑色终端窗口。
+            kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+        try:
+            proc = subprocess.Popen(
+                [_cli_python(), str(CLI_SCRIPT), *tokens],
+                cwd=str(ROOT_DIR),
+                stdin=subprocess.PIPE if secrets else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+                **kwargs,
+            )
+        except OSError as e:
+            return self._err(f"启动 CLI 失败：{e}")
+        if secrets:
+            try:
+                if proc.stdin:
+                    proc.stdin.write(json.dumps(secrets, ensure_ascii=False) + "\n")
+                    proc.stdin.close()
+            except OSError as e:
+                services.logger.warning("[cli] 传递凭据失败：%s", e)
+
+        _prune_cli_jobs()
+        job_id = uuid.uuid4().hex
+        with _CLI_LOCK:
+            _CLI_JOBS[job_id] = {
+                "proc": proc, "output": "", "done": False, "code": None,
+                "truncated": False, "started": time.time(), "finished": None,
+            }
+        threading.Thread(target=_cli_reader, args=(job_id,), daemon=True,
+                         name=f"moli-cli-{job_id[:6]}").start()
+        return {"ok": True, "job_id": job_id, "pid": proc.pid}
+
+    def cli_poll(self, payload=None):
+        p = self._payload(payload)
+        job_id = str(p.get("job_id") or "")
+        with _CLI_LOCK:
+            job = _CLI_JOBS.get(job_id)
+            if job is None:
+                return self._err("CLI 任务不存在或已过期")
+            return {
+                "ok": True,
+                "job_id": job_id,
+                "done": bool(job.get("done")),
+                "code": job.get("code"),
+                "output": str(job.get("output") or ""),
+                "truncated": bool(job.get("truncated")),
+            }
+
+    def cli_use_current(self, payload=None):
+        """把界面当前登录会话写入 data/cli_session.json，供底部 CLI 复用。"""
+        p = self._payload(payload)
+        user = str(p.get("user") or "").strip()
+        school_code = str(p.get("school_code") or "").strip()
+        token = str(p.get("token") or "").strip()
+        if not (user and school_code and token):
+            return self._err("当前没有可同步的登录会话")
+        areas = []
+        for item in p.get("run_areas") or []:
+            if isinstance(item, dict):
+                name = str(item.get("raName") or item.get("name") or "").strip()
+            else:
+                name = str(item or "").strip()
+            if name:
+                areas.append(name)
+        row = {
+            "user": user,
+            "school_code": school_code,
+            "uuid": str(p.get("uuid") or "").strip(),
+            "device_name": str(p.get("device_name") or "").strip(),
+            "token": token,
+            "run_areas": areas,
+        }
+        try:
+            secure_store.save_cli_session(row, CLI_SESSION_PATH)
+        except OSError as e:
+            return self._err(f"写入 CLI 会话失败：{e}")
+        return {"ok": True, "user": user, "school_code": school_code}
+
+    def save_console_text(self, payload=None):
+        """把控制台当前显示内容导出到 data/exports/，不弹系统保存框。"""
+        p = self._payload(payload)
+        text = str(p.get("text") or "")
+        if not text.strip():
+            return self._err("当前面板没有可导出的内容")
+        kind = re.sub(r"[^A-Za-z0-9_-]+", "", str(p.get("kind") or "console"))[:16] or "console"
+        if len(text) > 2 * 1024 * 1024:
+            text = text[-2 * 1024 * 1024:]
+        out_dir = ROOT_DIR / "data" / "exports"
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stem = f"console-{kind}-{time.strftime('%Y%m%d-%H%M%S')}"
+            path = out_dir / f"{stem}.log"
+            n = 2
+            while path.exists():
+                path = out_dir / f"{stem}-{n}.log"
+                n += 1
+            path.write_text(text, encoding="utf-8")
+        except OSError as e:
+            return self._err(f"导出控制台内容失败：{e}")
+        return {"ok": True, "path": str(path), "dir": str(out_dir), "name": path.name}
 
     def validate(self, payload=None):
         p = self._payload(payload)

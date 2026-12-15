@@ -9,7 +9,7 @@
     python cli.py records
     python cli.py export [--format csv|json] [--out 目录]
 
-登录态（token/uuid/device_name 等）保存在 data/cli_session.json
+登录态（token/uuid/device_name 等）保存在 data/cli_session.json，token 在 Windows 上用 DPAPI 加密
 """
 from __future__ import annotations
 
@@ -25,23 +25,23 @@ from pathlib import Path
 
 import api
 import exporter
+import secure_store
 import services
 from services import AppError
 
 ROOT = Path(__file__).resolve().parent
-SESSION_FILE = ROOT / "data" / "cli_session.json"
+SESSION_FILE = secure_store.CLI_SESSION_PATH
 
 
 def load_session() -> dict:
-    try:
-        return json.loads(SESSION_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+    return secure_store.load_cli_session(SESSION_FILE)
 
 
 def save_session(data: dict) -> None:
-    SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
-    SESSION_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        secure_store.save_cli_session(data, SESSION_FILE)
+    except OSError as e:
+        raise AppError(f"保存 CLI 会话失败：{e}") from e
 
 
 def require_session() -> dict:
@@ -214,6 +214,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("login", help="登录并保存本机登录态；带 --token 则接管已有会话")
     p.add_argument("--user", required=True, help="学号")
     p.add_argument("--password", help="密码（不传则交互式输入）")
+    p.add_argument("--credentials-stdin", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--school-code", default="106")
     p.add_argument("--uuid", default="", help="指定设备号（64 位十六进制），留空则自动生成或沿用上次")
     p.add_argument("--device-name", default="", help='指定设备名，如 "vivo(V2366GA)"')
@@ -262,6 +263,18 @@ def main() -> None:
         if stream.encoding and stream.encoding.lower().replace("-", "") != "utf8":
             stream.reconfigure(encoding="utf-8")
     args = build_parser().parse_args()
+    if getattr(args, "credentials_stdin", False):
+        try:
+            raw = sys.stdin.readline()
+            credentials = json.loads(raw) if raw.strip() else {}
+        except Exception as e:  # noqa: BLE001
+            print(f"错误: 读取凭据失败：{e}", file=sys.stderr)
+            sys.exit(2)
+        if isinstance(credentials, dict):
+            if not args.password and credentials.get("password"):
+                args.password = str(credentials["password"])
+            if not getattr(args, "token", "") and credentials.get("token"):
+                args.token = str(credentials["token"])
     if args.command == "login" and not args.password and not getattr(args, "token", ""):
         args.password = getpass.getpass("密码: ")
 

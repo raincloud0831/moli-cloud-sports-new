@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent
+_CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 PKG = "com.yunzhi.tiyu"
 DEVICE_ID_PATH = f"/sdcard/Android/data/{PKG}/files/.sys_device_id"
 PLAT_URL = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
@@ -77,8 +78,9 @@ LOG_TAG_FILTER = "snow:D"   # 历史上用的 tag 过滤，只作为最快的那
 
 def _run(args: list[str], timeout: int = 20) -> tuple[str, str, int]:
     try:
+        kwargs = {"creationflags": _CREATE_NO_WINDOW} if _CREATE_NO_WINDOW else {}
         r = subprocess.run(args, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=timeout)
+                           encoding="utf-8", errors="replace", timeout=timeout, **kwargs)
     except (subprocess.TimeoutExpired, OSError) as e:
         return "", str(e), -1
     return (r.stdout or "").strip(), (r.stderr or "").strip(), r.returncode
@@ -783,8 +785,9 @@ def _stream_stage(job: Job, args: list[str], stage_name: str, deadline: float,
                   spawn, periodic, periodic_every: float) -> dict[str, Any] | None:
     """跑一档流式抓取：拿到就返回结果，这一档没起效返回 None（交给下一档/轮询）。"""
     try:
+        kwargs = {"creationflags": _CREATE_NO_WINDOW} if _CREATE_NO_WINDOW else {}
         proc = spawn(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                     text=True, encoding="utf-8", errors="replace", bufsize=1)
+                     text=True, encoding="utf-8", errors="replace", bufsize=1, **kwargs)
     except (OSError, ValueError) as e:
         job.note_once(f"stream:spawn:{stage_name}", f"流式抓日志起不来（{e}），改用轮询")
         return None

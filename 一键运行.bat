@@ -44,6 +44,7 @@ set "VENV=%PROJ%\.venv"
 set "PYHOME=%PROJ%\python-%PYVER%"
 set "READY=%VENV%\.moli-ready"
 set "VENVPY=%VENV%\Scripts\python.exe"
+set "VENVPYW=%VENV%\Scripts\pythonw.exe"
 set "WORK=%PROJ%\.tmp"
 set "IDX1=https://pypi.tuna.tsinghua.edu.cn/simple/"
 set "IDX2=https://mirrors.aliyun.com/pypi/simple/"
@@ -139,12 +140,10 @@ if defined ARG_NOGUI goto :end_ok
 echo [3/3] 启动客户端…
 echo.
 set "PYTHONUTF8=1"
-"%VENVPY%" "%APP%"
-set "RC=%ERRORLEVEL%"
-if not "%RC%"=="0" (
-    echo.
-    echo 客户端异常退出（返回码 %RC%），完整日志见 moli\logs\app.log
-    pause
+if exist "%VENVPYW%" (
+    start "" "%VENVPYW%" "%APP%"
+) else (
+    start "" "%VENVPY%" "%APP%"
 )
 goto :end_ok
 

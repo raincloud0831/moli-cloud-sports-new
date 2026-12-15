@@ -25,6 +25,7 @@ from typing import Any, Optional
 logger = logging.getLogger("moli.secure")
 
 CRED_PATH = Path(__file__).resolve().parent / "data" / "credentials.json"
+CLI_SESSION_PATH = Path(__file__).resolve().parent / "data" / "cli_session.json"
 _ENTROPY = b"moli-cloud-sports/credentials/v1"
 _UI_FORBIDDEN = 0x1
 _IS_WINDOWS = os.name == "nt"
@@ -187,3 +188,57 @@ def status() -> dict[str, Any]:
         "school_code": creds["school_code"], "saved_at": creds["saved_at"],
         "message": f"已保存 {creds['user']} 的凭据",
     }
+
+
+def save_cli_session(data: dict[str, Any], path: Path | str | None = None) -> Path:
+    """保存 CLI/SDK 会话；Windows 上 token 走 DPAPI，不写明文。"""
+    p = Path(path) if path else CLI_SESSION_PATH
+    payload = dict(data or {})
+    token = str(payload.pop("token", "") or "")
+    payload.pop("token_protected", None)
+    if token:
+        try:
+            payload["token_protected"] = protect(token)
+        except OSError:
+            if os.name == "nt":
+                raise
+            # 非 Windows 仅用于开发调试，保留原有可用性。
+            payload["token"] = token
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(p)
+    return p
+
+
+def load_cli_session(path: Path | str | None = None) -> dict[str, Any]:
+    """读取 CLI/SDK 会话；旧明文 token 会在 Windows 上自动迁移为 DPAPI。"""
+    p = Path(path) if path else CLI_SESSION_PATH
+    if not p.is_file():
+        return {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:  # noqa: BLE001 - 会话文件坏了按未登录处理
+        logger.warning("[cli_session] 读取失败：%s", e)
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    token = ""
+    if raw.get("token"):
+        token = str(raw.get("token") or "")
+        if os.name == "nt":
+            try:
+                save_cli_session({**raw, "token": token}, p)
+            except OSError as e:
+                logger.warning("[cli_session] 旧明文 token 迁移失败：%s", e)
+    elif raw.get("token_protected"):
+        try:
+            token = unprotect(str(raw.get("token_protected") or ""))
+        except OSError as e:
+            logger.warning("[cli_session] token 解不开：%s", e)
+    raw.pop("token_protected", None)
+    if token:
+        raw["token"] = token
+    else:
+        raw.pop("token", None)
+    return raw

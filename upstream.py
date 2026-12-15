@@ -979,7 +979,20 @@ async def get_sport_detail(school_url: str, token: str, uuid: str, device_name: 
     stat = await get_home_run_stat(
         school_url=school_url, uuid=uuid, device_name=device_name, token=token,
     )
-    records = await have_yd_info(
-        school_url=school_url, token=token, uuid=uuid, device_name=device_name,
-    )
-    return {"stat": stat, "records": records}
+    term = ""
+    records = {}
+    try:
+        xn_list = await list_xn_year_xq_by_student_id(
+            school_url=school_url, token=token, uuid=uuid, device_name=device_name,
+        )
+        if xn_list:
+            term = str(xn_list[0].get("value") or "")
+            records = await crs_reocord_info_list(
+                school_url=school_url, token=token, uuid=uuid,
+                device_name=device_name, table_name=term,
+            )
+    except Exception:
+        records = await have_yd_info(
+            school_url=school_url, token=token, uuid=uuid, device_name=device_name,
+        )
+    return {"stat": stat, "records": records, "term": term}

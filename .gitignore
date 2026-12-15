@@ -7,7 +7,6 @@ data/storage/
 data/cache/
 data/exports/
 data/faces/
-data/silent/
 data/tmp/
 # 含 token / 账号的本地状态，绝不入库
 data/plan.json
@@ -44,5 +43,5 @@ preview/
 map.html
 *.amap-key
 amap_key.txt
-# 打包产物：发行包只放 Releases，不进仓库
-dist/
+# devinfo.py 按需下载的 adb 工具（运行时产物，不入库）
+platform-tools/

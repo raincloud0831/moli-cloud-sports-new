@@ -53,7 +53,19 @@ class Store:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             rows = raw.get("accounts", []) if isinstance(raw, dict) else raw
-            return [dict(row) for row in rows if isinstance(row, dict) and row.get("id")]
+            out = [dict(row) for row in rows if isinstance(row, dict) and row.get("id")]
+            # v2.7 前没有 enabled 字段：旧账号的勾选状态是唯一迁移依据。
+            changed = False
+            for row in out:
+                if "enabled" not in row:
+                    row["enabled"] = bool(row.get("sync_selected")) if "sync_selected" in row else True
+                    changed = True
+            if changed:
+                try:
+                    self._write(out)
+                except OSError:
+                    pass
+            return out
         except (OSError, ValueError, TypeError):
             return []
 
@@ -79,6 +91,7 @@ class Store:
             "has_password": bool(row.get("password_protected")),
             "face_profile": str(row.get("face_profile") or ""),
             "sync_selected": bool(row.get("sync_selected")),
+            "enabled": bool(row.get("enabled", True)),
             "bound_ra_name": str(row.get("bound_ra_name") or ""),
             "distance_m": int(row.get("distance_m") or 0),
             "run_areas": [
@@ -148,6 +161,7 @@ class Store:
             "run_areas": session.get("run_areas") if isinstance(session.get("run_areas"), list) else [],
             "face_profile": "",
             "sync_selected": False,
+            "enabled": True,
             "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
         for key in _PROFILE_KEYS:
@@ -166,6 +180,7 @@ class Store:
                 # 登录/切换只刷新会话，不覆盖账号级的绑定与勾选
                 row["face_profile"] = str(old.get("face_profile") or "")
                 row["sync_selected"] = bool(old.get("sync_selected"))
+                row["enabled"] = bool(old.get("enabled", True))
                 row["bound_ra_name"] = str(old.get("bound_ra_name") or "")
                 row["distance_m"] = int(old.get("distance_m") or 0)
                 rows[rows.index(old)] = row
@@ -193,6 +208,7 @@ class Store:
             "face_profile": str(row.get("face_profile") or ""),
             "bound_ra_name": str(row.get("bound_ra_name") or ""),
             "distance_m": int(row.get("distance_m") or 0),
+            "enabled": bool(row.get("enabled", True)),
         }
         for key_name in _PROFILE_KEYS:
             session[key_name] = row.get(key_name) or ""
@@ -231,7 +247,7 @@ class Store:
             return {"ok": True, "id": row["id"], "face_profile": row["face_profile"]}
 
     def set_run_config(self, key: str, ra_name: str, distance_m: int) -> dict[str, Any]:
-        """绑定账号跑区与单次距离；ra_name 为空=跟随批量跑区，distance=0=跟随主页。"""
+        """绑定账号跑区与单次距离；ra_name 为空=随机跑区，distance=0=跟随主页。"""
         ra_name = str(ra_name or "").strip()
         try:
             distance = int(distance_m or 0)
@@ -292,6 +308,33 @@ class Store:
                 row["sync_selected"] = str(row.get("id")) in wanted
             self._write(rows)
         return [str(row.get("id")) for row in rows if row.get("sync_selected")]
+
+    def set_enabled(self, keys: list[str], enabled: bool) -> list[str]:
+        """启用 / 停用账号；停用的账号不参与批量、主页切换和跑步。"""
+        keys = [str(k) for k in (keys or []) if str(k)]
+        if not keys:
+            raise ValueError("没有指定账号")
+        with self._lock:
+            rows = self._read()
+            for key in keys:
+                row = self._find(rows, key)
+                row["enabled"] = bool(enabled)
+                row["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            self._write(rows)
+            return [str(row.get("id")) for row in rows if bool(row.get("enabled", True))]
+
+    def enabled_ids(self) -> list[str]:
+        with self._lock:
+            return [str(row.get("id")) for row in self._read() if bool(row.get("enabled", True))]
+
+    def identity_enabled(self, school_code: str, user: str) -> bool | None:
+        """按学校 + 学号查启用状态；账号库里没有这个账号时返回 None（不拦截）。"""
+        wanted = account_id({"school_code": school_code, "user": user})
+        with self._lock:
+            for row in self._read():
+                if str(row.get("id") or "") == wanted:
+                    return bool(row.get("enabled", True))
+        return None
 
     def remove(self, key: str) -> dict[str, Any]:
         with self._lock:
@@ -355,3 +398,15 @@ def selected_ids() -> list[str]:
 
 def set_selected(ids: list[str]) -> list[str]:
     return _default.set_selected(ids)
+
+
+def set_enabled(keys: list[str], enabled: bool) -> list[str]:
+    return _default.set_enabled(keys, enabled)
+
+
+def enabled_ids() -> list[str]:
+    return _default.enabled_ids()
+
+
+def identity_enabled(school_code: str, user: str) -> bool | None:
+    return _default.identity_enabled(school_code, user)

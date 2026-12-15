@@ -130,6 +130,8 @@ MAX_LATERAL_DEVIATION_M: float = 12.0   # 没有围栏时的兜底：离原轨�
 # 单个采样段（2 秒）能出现的最大瞬时速度：真机偶尔也有几根 20~30 km/h 的毛刺，
 # 但超过这个值就属于"一看就不对"。逐点尖峰和体检都按它收口。
 MAX_SEGMENT_SPEED_MS: float = 9.0
+EDGE_ZERO_FRACTION: float = 0.03          # 每圈首尾只留 3% 的过渡带（约 12 米）收回到锚点
+LAP_ANCHOR_STEP_M: float = 0.6            # 每圈过线位置的随机漂移（米），圈与圈不再踩同一点
 
 # 每项允许的范围：超出就夹到边界，而不是直接报错，免得界面一个手滑就提交失败
 STYLE_BOUNDS: Dict[str, Tuple[float, float]] = {
@@ -1098,6 +1100,23 @@ def fit_field_scale(base: Sequence[GPSPoint], cumulative: Sequence[float],
     return build(0.05)
 
 
+def _edge_envelope(t: float, edge: float = EDGE_ZERO_FRACTION) -> float:
+    """只在每圈首尾极短一段里把扰动收回到锚点，中段保持满幅。
+
+    原来用 sin^4(πt)，前 20% 的圈（约 85 米）扰动都不到 12%，看起来就是
+    "每圈开头结尾都挤成一条线"。改成只留 3% 的过渡带（约 12 米），
+    圈间差异一直保持到快过线为止。
+    """
+    if t <= 0.0 or t >= 1.0:
+        return 0.0
+    if t < edge:
+        return 0.5 - 0.5 * math.cos(math.pi * t / edge)
+    if t > 1.0 - edge:
+        return 0.5 - 0.5 * math.cos(math.pi * (1.0 - t) / edge)
+    return 1.0
+
+
+SMOOTH_SPACING_M: float = 2.5        # 轨迹加密后的点间距（米）
 
 def measure_recorded_style(rec: Dict[str, Any]) -> Dict[str, Any]:
     """量一条真机记录的"走线特征"，用来校准合成参数。
@@ -1486,11 +1505,12 @@ def apply_lap_variation(
     field: Optional[Dict[str, Any]] = None,
     route_offset_m: float = 0.0,
 ) -> List[GPSPoint]:
-    """生成第 lap_no 圈的实际走线（场模式）。
+    """生成第 lap_no 圈的实际走线。
 
-    偏移只由「累计里程 s」决定：`offset = 走线场(s) − 整场均值`，沿法向施加。
-    因此圈 k 的末点与圈 k+1 的首点算的是同一个 s、同一个法向，接点严格相同，
-    闭环不会被破坏；圈与圈之间靠不同周期的慢漂移自然错开，不需要逐圈随机。
+    这一圈的偏移 = 「起点偏移 → 终点偏移」的线性慢漂移 + 圈内偏置 + 横向摆动 + 抖动。
+    start_offset / end_offset 不传时退回原来"整场共用一个偏移"的行为（首尾闭合）；
+    传了就允许这一圈从上一圈的终点接着跑、结束时停在另一个位置——真机不会每圈
+    都踩在同一个点上，连续轨迹也不该在圈界处收成一条线。
     """
     if len(base_points) < 3:
         raise ValueError("base_points 数量不足")
@@ -1499,11 +1519,12 @@ def apply_lap_variation(
     if isinstance(lap_no, bool) or not isinstance(lap_no, int) or lap_no < 0:
         raise ValueError("lap_no 必须为非负整数")
 
+    random_source = rng or random.Random()
     style = normalize_style(style)
 
     unique_points = base_points[:-1]
 
-    if True:   # 曾经是 field is not None 的分支：现在只有这一条路
+    if field is not None:
         # 场模式：偏移只看"跑了多远"，圈界不再是特殊位置。
         # 关键：偏移是**沿法向**的横向位移（米），不是"朝一个固定方向平移经纬度"。
         # 后者会把整条闭合跑道整体挪走——左直道相对跑道偏内、右直道相对跑道偏外，
@@ -1532,11 +1553,151 @@ def apply_lap_variation(
                     base_points[-1][1] + n_lat * offset_m))
         # 场模式也要过围栏：越界点朝原轨迹拉回来（起点/终点同源，拉回结果一致，接点不断）
         return clamp_points_into_fence(base_points, pts, fence or [])
-    # 旧版还有一条"没有走线场时按圈抽偏移"的兜底分支（约 140 行）。
-    # 它算的是经纬度固定方向平移，正是最早"左段贴内道、右段贴外道"的来源，
-    # 而且两个调用点都会传 field，这段代码根本走不到。这里直接删掉，
-    # 以后谁再调用都显式报错，免得又改错函数。
-    raise ValueError("apply_lap_variation 需要 route_field（旧版逐圈偏移已移除）")
+    mean_lat = sum(lat for _, lat in unique_points) / max(1, len(unique_points))
+    cos_lat = max(0.2, math.cos(math.radians(mean_lat)))
+    shift_lat_deg = style["path_shift_m"] / METERS_PER_DEG_LAT
+    shift_lon_deg = style["path_shift_m"] / (METERS_PER_DEG_LAT * cos_lat)
+    wobble_lat_deg = style["path_wobble_m"] / METERS_PER_DEG_LAT
+    wobble_lon_deg = style["path_wobble_m"] / (METERS_PER_DEG_LAT * cos_lat)
+
+    if start_offset is not None:
+        start = (float(start_offset[0]), float(start_offset[1]))
+    elif shared_shift is not None:
+        start = (float(shared_shift[0]), float(shared_shift[1]))
+    else:
+        # 每圈的横向偏移按"梯子"排：真人跑圈是慢慢往外/往里漂，不是每圈随机跳到对面去。
+        # 以前这里是对 ±shift 均匀抽样，5 圈会互相穿插、看着像乱线；tanh 梯子单调、
+        # 会饱和，圈与圈顺序不乱，也不至于每圈叠在一起。
+        ladder = math.tanh(0.45 * lap_no - 0.9) * 0.85 + 0.15 * math.sin(2.1 * lap_no)
+        jitter_lon = random_source.uniform(-0.1, 0.1) * shift_lon_deg
+        jitter_lat = random_source.uniform(-0.1, 0.1) * shift_lat_deg
+        start = (ladder * shift_lon_deg + jitter_lon,
+                 ladder * shift_lat_deg + jitter_lat)
+    end = start if end_offset is None else (float(end_offset[0]), float(end_offset[1]))
+    for point in (start, end):
+        if not math.isfinite(point[0]) or not math.isfinite(point[1]):
+            raise ValueError("起止偏移必须包含有限数值")
+
+    # 起止点本身也得在围栏里：偏移太大就按比例收回（锚点是最不能出界的地方）
+    if fence:
+        def anchor_inside(k: float) -> bool:
+            first = (base_points[0][0] + start[0] * k, base_points[0][1] + start[1] * k)
+            last = (base_points[-1][0] + end[0] * k, base_points[-1][1] + end[1] * k)
+            return point_in_polygon(first, fence) and point_in_polygon(last, fence)
+
+        if not anchor_inside(1.0):
+            low_k, high_k = 0.0, 1.0
+            for _ in range(12):
+                mid_k = (low_k + high_k) / 2.0
+                if anchor_inside(mid_k):
+                    low_k = mid_k
+                else:
+                    high_k = mid_k
+            start = (start[0] * low_k, start[1] * low_k)
+            end = (end[0] * low_k, end[1] * low_k)
+
+    lap_phase = lap_no * math.pi * (3.0 - math.sqrt(5.0))
+    phase1 = random_source.uniform(0.0, math.pi * 2.0) + lap_phase
+    phase2 = random_source.uniform(0.0, math.pi * 2.0) - lap_phase * 0.63
+    phase3 = random_source.uniform(0.0, math.pi * 2.0) + lap_phase * 1.37
+    freq1 = random_source.choice((1, 2))
+    freq2 = random_source.choice((2, 3))
+    freq3 = random_source.choice((4, 5, 6))
+    amplitude_scale = random_source.uniform(0.85, 1.15)
+
+    # 这一圈的"走线习惯"：偏内道/偏外道（中段最明显，首尾被包络压回）
+    bias_lon = random_source.uniform(-0.45, 0.45) * shift_lon_deg
+    bias_lat = random_source.uniform(-0.45, 0.45) * shift_lat_deg
+
+    if base_cumulative_distances is None:
+        base_cumulative = build_cumulative_distances(base_points)
+    else:
+        if len(base_cumulative_distances) != len(base_points):
+            raise ValueError("base_cumulative_distances 数量与轨迹点不一致")
+        base_cumulative = list(base_cumulative_distances)
+        if (
+            not math.isclose(base_cumulative[0], 0.0, abs_tol=1e-12)
+            or base_cumulative[-1] <= 0
+            or any(not math.isfinite(v) for v in base_cumulative)
+            or any(right <= left for left, right in zip(base_cumulative, base_cumulative[1:]))
+        ):
+            raise ValueError("base_cumulative_distances 必须严格递增且有效")
+    base_total_length = base_cumulative[-1]
+
+    def build(scale: float) -> List[GPSPoint]:
+        """scale 只作用在"圈内扰动"上；起止偏移保持不变，才能和上/下一圈接上。"""
+        pts: List[GPSPoint] = []
+        for i, (lon, lat) in enumerate(unique_points):
+            t = base_cumulative[i] / base_total_length
+            envelope = _edge_envelope(t)
+            ramp_lon = start[0] + (end[0] - start[0]) * t
+            ramp_lat = start[1] + (end[1] - start[1]) * t
+
+            wave_lon = (
+                math.sin(t * math.pi * 2.0 * freq1 + phase1) * wobble_lon_deg
+                + math.sin(t * math.pi * 2.0 * freq2 + phase2) * (wobble_lon_deg * 0.35)
+            ) * envelope * amplitude_scale
+            wave_lat = (
+                math.cos(t * math.pi * 2.0 * freq1 + phase2) * wobble_lat_deg
+                + math.cos(t * math.pi * 2.0 * freq2 + phase1) * (wobble_lat_deg * 0.35)
+            ) * envelope * amplitude_scale
+            jitter_lon = math.sin(t * math.pi * 2.0 * freq3 + phase3) * wobble_lon_deg * 0.25 * envelope
+            jitter_lat = math.cos(t * math.pi * 2.0 * freq3 + phase3) * wobble_lat_deg * 0.25 * envelope
+            # 偏置也要被包络压回 0，否则首点的偏移就不等于 start，圈与圈接不上
+            mid_lon = (bias_lon * envelope + wave_lon + jitter_lon) * scale
+            mid_lat = (bias_lat * envelope + wave_lat + jitter_lat) * scale
+
+            varied_lon = lon + ramp_lon + mid_lon
+            varied_lat = lat + ramp_lat + mid_lat
+            if not (-180.0 <= varied_lon <= 180.0):
+                raise ValueError(f"扰动后经度超范围: {varied_lon}")
+            if not (-90.0 <= varied_lat <= 90.0):
+                raise ValueError(f"扰动后纬度超范围: {varied_lat}")
+            pts.append((varied_lon, varied_lat))
+        pts.append((base_points[-1][0] + end[0], base_points[-1][1] + end[1]))
+        return pts
+
+    varied = build(1.0)
+
+    # 圈内扰动再大也不能越出跑区：只收这一部分，起止点不动（动了就接不上）
+    if fence or MAX_LATERAL_DEVIATION_M > 0:
+        def acceptable(pts: Sequence[GPSPoint]) -> bool:
+            if MAX_LATERAL_DEVIATION_M > 0 and max_deviation_m(pts, base_points, mean_lat) > MAX_LATERAL_DEVIATION_M + 1e-6:
+                return False
+            if fence and any(not point_in_polygon(p, fence) for p in pts):
+                return False
+            return True
+
+        if not acceptable(varied):
+            # 逐档往回退（不用二分：缩放和"是否越界"不是严格单调的）
+            for scale in (0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.05, 0.0):
+                candidate = build(scale)
+                if acceptable(candidate):
+                    varied = candidate
+                    break
+            else:
+                varied = build(0.0)     # 连"纯漂移"都越界：围栏本身画得有问题，交回最小扰动版
+
+        # 最后一道保险：真有点落在围栏外，就把它朝原轨迹方向拉回来（起终点已在围栏内，不会被拉）
+        if fence:
+            safe: List[GPSPoint] = []
+            for base_pt, pt in zip(base_points, varied):
+                if point_in_polygon(pt, fence):
+                    safe.append(pt)
+                    continue
+                low_k, high_k = 0.0, 1.0
+                for _ in range(20):
+                    mid_k = (low_k + high_k) / 2.0
+                    cand = (base_pt[0] + (pt[0] - base_pt[0]) * mid_k,
+                            base_pt[1] + (pt[1] - base_pt[1]) * mid_k)
+                    if point_in_polygon(cand, fence):
+                        low_k = mid_k
+                    else:
+                        high_k = mid_k
+                safe.append((base_pt[0] + (pt[0] - base_pt[0]) * low_k,
+                             base_pt[1] + (pt[1] - base_pt[1]) * low_k))
+            varied = safe
+    return varied
 
 
 def append_closed_lap_to_continuous_route(

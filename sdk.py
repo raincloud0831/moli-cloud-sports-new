@@ -58,6 +58,7 @@ with _silent_import():
     import upstream
 
 import exporter
+import secure_store
 
 AppError = services.AppError
 LoginRequest = services.LoginRequest
@@ -91,7 +92,7 @@ def devices() -> dict[str, str]:
 
 
 def session_file() -> pathlib.Path:
-    return ROOT / "data" / "cli_session.json"
+    return secure_store.CLI_SESSION_PATH
 
 
 def session_from_file(path: pathlib.Path | str | None = None) -> SessionData:
@@ -99,7 +100,7 @@ def session_from_file(path: pathlib.Path | str | None = None) -> SessionData:
     p = pathlib.Path(path) if path else session_file()
     if not p.is_file():
         raise AppError(f"本机无会话文件 {p}，请先执行 python cli.py login --user <学号>")
-    data = json.loads(p.read_text(encoding="utf-8"))
+    data = secure_store.load_cli_session(p)
     if not data.get("token"):
         raise AppError("会话文件里没有 token")
     return data
@@ -134,9 +135,7 @@ class Client:
     def save_session(self, path: pathlib.Path | str | None = None) -> pathlib.Path:
         """存成 cli.py 可直接复用的 data/cli_session.json。"""
         p = pathlib.Path(path) if path else session_file()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-        return p
+        return secure_store.save_cli_session(self.to_dict(), p)
 
     @property
     def _ids(self) -> dict[str, str]:

@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import json
 import os
+import hmac
+import re
+import secrets
 import sys
 import time
 from pathlib import Path
@@ -26,25 +29,66 @@ from bridge import Bridge
 ROOT = Path(__file__).resolve().parent
 ENTRY = (ROOT / "static" / "index.html").as_uri() + "#app"
 
+
+def ui_method_allowlist() -> set[str]:
+    """从当前前端源码收集实际会调用的桥接方法，作为最小暴露面。"""
+    try:
+        html = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+    except OSError:
+        return set()
+    return {
+        m.group(2)
+        for m in re.finditer(
+            r"""(?<![\w$])call\(\s*(['"])([A-Za-z_][A-Za-z0-9_]*)\1""",
+            html,
+        )
+    }
+
+
 SETUP_JS = """
-new QWebChannel(qt.webChannelTransport, function(channel){
-  var api = channel.objects.api;
-  window.__pending = {}; window.__cbid = 0;
-  window.__resolve = function(id, v){ var f = window.__pending[id]; if (f) { delete window.__pending[id]; f(v); } };
-  window.pywebview = { api: {} };
-  %s.forEach(function(m){
-    window.pywebview.api[m] = function(payload){
-      return new Promise(function(resolve){
-        var id = ++window.__cbid;
-        window.__pending[id] = resolve;
-        api.invoke(m, id, JSON.stringify(payload === undefined ? null : payload));
-      });
-    };
+const bridgeSecret = __MOLI_SECRET__;
+const bridgeMethods = __MOLI_METHODS__;
+const pending = new Map();
+const NativePromise = Promise;
+const jsonStringify = JSON.stringify;
+const jsonParse = JSON.parse;
+let bridgeSeq = 0;
+let bridgeApi = null;
+function bridgeCall(method, payload){
+  return new NativePromise(function(resolve){
+    const id = ++bridgeSeq;
+    pending.set(id, resolve);
+    bridgeApi.invoke(method, id, jsonStringify(payload === undefined ? null : payload), bridgeSecret);
   });
-  window.pywebview.openUrl = function(url){ api.open_url(String(url || '')); };
-  window.pywebview.openPath = function(path){ api.open_path(String(path || '')); };
-  window.pywebview.copyText = function(text){ api.copy_text(String(text || '')); };
-  document.dispatchEvent(new Event('pywebviewready'));
+}
+new QWebChannel(qt.webChannelTransport, function(channel){
+  bridgeApi = channel.objects.api;
+  bridgeApi.bridge_result.connect(function(id, text){
+    const resolve = pending.get(id);
+    if(!resolve)return;
+    pending.delete(id);
+    let value;
+    try{ value = jsonParse(text); }catch(e){ value = {__error:'桥接返回解析失败'}; }
+    resolve(value);
+  });
+  const native = {
+    api: {},
+    openUrl: function(url){ bridgeApi.open_url(String(url || ''), bridgeSecret); },
+    openPath: function(path){ bridgeApi.open_path(String(path || ''), bridgeSecret); },
+    copyText: function(text){ bridgeApi.copy_text(String(text || ''), bridgeSecret); },
+  };
+  bridgeMethods.forEach(function(m){
+    native.api[m] = function(payload){ return bridgeCall(m, payload); };
+  });
+  try{
+    if(window.qt&&window.qt.webChannelTransport){
+      Object.freeze(window.qt.webChannelTransport);
+      Object.defineProperty(window.qt,'webChannelTransport',{value:window.qt.webChannelTransport,writable:false,configurable:false,enumerable:false});
+      Object.freeze(window.qt);
+      Object.defineProperty(window,'qt',{value:window.qt,writable:false,configurable:false,enumerable:false});
+    }
+  }catch(e){}
+  document.dispatchEvent(new CustomEvent('pywebviewready', {detail: native}));
 });
 """
 
@@ -75,7 +119,7 @@ class _Task(QRunnable):
 
 
 class Api(QObject):
-    js_ready = pyqtSignal(str)
+    bridge_result = pyqtSignal(int, str)
     open_url_requested = pyqtSignal(str)
     open_path_requested = pyqtSignal(str)
     copy_text_requested = pyqtSignal(str)
@@ -84,15 +128,18 @@ class Api(QObject):
         super().__init__()
         self._page = page
         self._bridge = bridge
+        self.secret = secrets.token_hex(32)
+        self.allowed_methods = ui_method_allowlist()
         # 桥接调用专用线程池：不跟 Qt 内部任务抢 globalInstance()
         self._pool = pool
-        self.js_ready.connect(self._run_js)  # 跨线程 → 自动排队到 GUI 线程
         self.open_url_requested.connect(self._open_url)
         self.open_path_requested.connect(self._open_path)
         self.copy_text_requested.connect(self._copy_text)
 
-    @pyqtSlot(str, int, str)
-    def invoke(self, name: str, call_id: int, payload_json: str):
+    @pyqtSlot(str, int, str, str)
+    def invoke(self, name: str, call_id: int, payload_json: str, auth: str):
+        if not hmac.compare_digest(str(auth or ""), self.secret):
+            return
         try:
             payload = json.loads(payload_json) if payload_json else None
         except Exception:
@@ -104,16 +151,22 @@ class Api(QObject):
                                     pool.activeThreadCount(), name)
         pool.start(_Task(self, name, call_id, payload))
 
-    @pyqtSlot(str)
-    def open_url(self, url: str):
+    @pyqtSlot(str, str)
+    def open_url(self, url: str, auth: str):
+        if not hmac.compare_digest(str(auth or ""), self.secret):
+            return
         self.open_url_requested.emit(url)
 
-    @pyqtSlot(str)
-    def open_path(self, path: str):
+    @pyqtSlot(str, str)
+    def open_path(self, path: str, auth: str = ""):
+        if not hmac.compare_digest(str(auth or ""), self.secret):
+            return
         self.open_path_requested.emit(path)
 
-    @pyqtSlot(str)
-    def copy_text(self, text: str):
+    @pyqtSlot(str, str)
+    def copy_text(self, text: str, auth: str = ""):
+        if not hmac.compare_digest(str(auth or ""), self.secret):
+            return
         self.copy_text_requested.emit(text)
 
     def _open_url(self, url: str):
@@ -134,17 +187,14 @@ class Api(QObject):
     def dispatch(self, name: str, call_id: int, payload):
         try:
             fn = getattr(self._bridge, name, None)
-            if fn is None or name.startswith("_"):
+            if fn is None or name.startswith("_") or name not in self.allowed_methods:
                 result: dict = {"__error": f"不支持的调用: {name}"}
             else:
                 result = fn(payload)
-            code = f"window.__resolve({call_id}, {json.dumps(result, ensure_ascii=True, default=str)})"
+            payload_text = json.dumps(result, ensure_ascii=True, default=str)
         except Exception as e:  # noqa: BLE001 - 统一兜底，避免 JS 侧悬挂
-            code = f"window.__resolve({call_id}, {json.dumps({'__error': str(e)})})"
-        self.js_ready.emit(code)
-
-    def _run_js(self, code: str):
-        self._page.runJavaScript(code)
+            payload_text = json.dumps({"__error": str(e)}, ensure_ascii=True)
+        self.bridge_result.emit(int(call_id), payload_text)
 
 
 def main() -> None:
@@ -202,17 +252,29 @@ def main() -> None:
     channel.registerObject("api", api)
     page.setWebChannel(channel)
 
-    methods = json.dumps(exposed_methods(bridge))
+    methods = json.dumps([
+        m for m in exposed_methods(bridge)
+        if m in api.allowed_methods
+    ])
 
     def on_loaded(ok: bool):
         if not ok:
             return
-        page.runJavaScript(qwebchannel_source(), lambda _: page.runJavaScript(SETUP_JS % methods))
+        setup = (SETUP_JS
+                 .replace("__MOLI_SECRET__", json.dumps(api.secret))
+                 .replace("__MOLI_METHODS__", methods))
+        page.runJavaScript(
+            "(function(){\n" + qwebchannel_source() + "\n"
+            "const __moliJson = window.JSON;\n"
+            "const JSON = {stringify: __moliJson.stringify.bind(__moliJson), parse: __moliJson.parse.bind(__moliJson)};\n"
+            "const Promise = window.Promise;\n"
+            + setup + "\n})();")
 
     page.loadFinished.connect(on_loaded)
 
-    view.setWindowTitle("茉莉运动")
-    view.setFixedSize(375, 760)
+    view.setWindowTitle("茉莉运动 · 3.0")
+    view.setMinimumSize(960, 640)
+    view.resize(1280, 820)
     view.load(QUrl(ENTRY))
     # 开发热调试：F5 / Ctrl+R 重读 HTML、CSS、JS，无需重启客户端。
     refresh = QShortcut(QKeySequence("F5"), view)
