@@ -410,15 +410,11 @@ body.dark .tab{color:#8f8f8f}
 body.dark .tab.on{color:#fff}
 body.dark .sicons{color:#f5f5f5}
 
-#face-profile.face-profile-select{width:100%;border:1.5px solid var(--line);background:var(--card);border-radius:12px;padding:11px 13px;color:var(--ink);font:600 13px var(--font-ui);appearance:auto}
-#face-profile.face-profile-select option{background:var(--card);color:var(--ink)}
-body.dark #face-profile.face-profile-select{background:#111;color:#f2f2f2;color-scheme:dark;border-color:#2a2a2a}
-body.dark #face-profile.face-profile-select option{background:#111;color:#f2f2f2}
 
 /* 柔和字重：正文和控件不过粗 */
 .v-label,.set-hint,.set-info,.task-note,.m-err,.uuid-hint{font-weight:700}
 .m-btn,.seg button,.mchip,.pill,.statusbar,.tab{font-weight:700}
-.m-field input,.m-field select,.dd-btn,.set-row input,.plan-row input,#face-profile.face-profile-select{font-weight:700}
+.m-field input,.m-field select,.dd-btn,.set-row input,.plan-row input{font-weight:700}
 .task-card .t-num,.run-info .kv b,.dt-hero .km{font-weight:800}
 
 /* ── 黑白编辑风：细线、留白、收掉圆角和阴影 ── */
@@ -462,15 +458,15 @@ body.dark .set-hint{background:transparent;color:#b5b5b5}
 body.dark .set-hint.warn{background:transparent;color:#bbb}
 .set-info{border-top:1px solid var(--line);padding-top:12px;margin-top:9px}
 .m-field{gap:0;margin-bottom:18px}
-.m-field input,.m-field select,.dd-btn,.set-row input,.plan-row input,.face-profile-select{
+.m-field input,.m-field select,.dd-btn,.set-row input,.plan-row input{
   background:transparent!important;border:0!important;border-bottom:1px solid var(--line)!important;
   border-radius:0!important;padding:11px 0!important;box-shadow:none!important;
 }
-.m-field input:focus,.m-field select:focus,.dd-btn:focus,.set-row input:focus,.plan-row input:focus,.face-profile-select:focus{
+.m-field input:focus,.m-field select:focus,.dd-btn:focus,.set-row input:focus,.plan-row input:focus:focus{
   border-bottom-color:var(--ink)!important;background:transparent!important;box-shadow:none!important;
 }
 body.dark .m-field input,body.dark .m-field select,body.dark .dd-btn,
-body.dark .set-row input,body.dark .plan-row input,body.dark .face-profile-select{
+body.dark .set-row input,body.dark .plan-row input{
   background:transparent!important;color:var(--ink);border-bottom-color:var(--line)!important;
 }
 .dd-btn{border-bottom:1px solid var(--line)!important;border-top:0!important;border-left:0!important;border-right:0!important}
@@ -594,18 +590,18 @@ body.dark .app-logo{background:linear-gradient(145deg,#f5f7f8,#b9c2ca);color:#0b
 .v-login h2{font-size:32px;letter-spacing:-.045em;margin-bottom:7px}
 .v-login .sub{font-size:10.5px;letter-spacing:.12em;margin-bottom:30px}
 .m-field{width:100%;gap:6px;margin-bottom:16px}
-.m-field input,.m-field select,.dd-btn,.set-row input,.plan-row input,.face-profile-select{
+.m-field input,.m-field select,.dd-btn,.set-row input,.plan-row input{
   width:100%;min-width:0;box-sizing:border-box;
   background:var(--glass-2)!important;color:var(--ink);
   border:1px solid var(--glass-border)!important;border-radius:15px!important;
   padding:12px 14px!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.18);
   -webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px);
 }
-.m-field input:focus,.m-field select:focus,.dd-btn:focus,.set-row input:focus,.plan-row input:focus,.face-profile-select:focus{
+.m-field input:focus,.m-field select:focus,.dd-btn:focus,.set-row input:focus,.plan-row input:focus:focus{
   border-color:rgba(255,255,255,.95)!important;
   box-shadow:0 0 0 3px rgba(255,255,255,.13),inset 0 1px 0 rgba(255,255,255,.3)!important;
 }
-body.dark .m-field input,body.dark .m-field select,body.dark .dd-btn,body.dark .set-row input,body.dark .plan-row input,body.dark .face-profile-select{
+body.dark .m-field input,body.dark .m-field select,body.dark .dd-btn,body.dark .set-row input,body.dark .plan-row input{
   background:rgba(255,255,255,.055)!important;border-color:rgba(255,255,255,.2)!important;color:var(--ink);
 }
 .dd-btn{display:flex;border-radius:15px;border:1px solid var(--glass-border)!important}
@@ -887,8 +883,9 @@ button{cursor:pointer}
 .daily-run-state.done{background:var(--wb-green-soft);color:var(--wb-green)}
 
 /* 首页两栏布局 */
-#view-home{padding-top:14px;overflow:hidden!important;scrollbar-width:none!important;-ms-overflow-style:none}
-#view-home::-webkit-scrollbar{display:none!important;width:0!important;height:0!important}
+#view-home{padding-top:14px;overflow-y:auto!important;overflow-x:hidden!important;scrollbar-width:thin;scrollbar-color:var(--wb-border-strong) transparent}
+#view-home::-webkit-scrollbar{display:block!important;width:8px!important}
+#view-home::-webkit-scrollbar-thumb{background:var(--wb-border-strong);border-radius:99px}
 #view-home .greet{padding-bottom:14px!important;margin-bottom:14px!important}
 #btn-logout{margin-top:28px!important}
 .home-columns{display:grid;grid-template-columns:minmax(0,.95fr) minmax(0,1.05fr);gap:16px;align-items:stretch}
@@ -942,13 +939,13 @@ button{cursor:pointer}
 
 /* ── 表单与下拉 ── */
 .m-field{display:grid;gap:6px;margin-bottom:12px;width:100%}
-.m-field input,.m-field select,.set-row input,.plan-row input,.plan-row select,.face-profile-select,.track-switch-select,#school-search,#in-uuid,#in-device-custom{
+.m-field input,.m-field select,.set-row input,.plan-row input,.plan-row select,..track-switch-select,#school-search,#in-uuid,#in-device-custom{
   width:100%;min-width:0;height:36px;padding:7px 12px!important;border:1px solid var(--wb-border)!important;border-radius:8px!important;
   background:var(--wb-card)!important;color:var(--wb-text)!important;font-family:var(--font-ui);font-size:13px!important;font-weight:400!important;line-height:1.4;
   outline:0!important;box-shadow:none!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important;
 }
 .m-field input::placeholder,.plan-row input::placeholder,.set-row input::placeholder,#school-search::placeholder{color:var(--wb-border-strong)}
-.m-field input:focus,.m-field select:focus,.set-row input:focus,.plan-row input:focus,.plan-row select:focus,.face-profile-select:focus,#school-search:focus,#in-uuid:focus,#in-device-custom:focus{
+.m-field input:focus,.m-field select:focus,.set-row input:focus,.plan-row input:focus,.plan-row select:focus:focus,#school-search:focus,#in-uuid:focus,#in-device-custom:focus{
   border-color:var(--wb-primary)!important;box-shadow:0 0 0 2px rgba(22,93,255,.12)!important;background:var(--wb-card)!important;
 }
 select option{background:var(--wb-card);color:var(--wb-text)}
@@ -1356,7 +1353,7 @@ button,input,select,textarea,option,.dd-btn,.dd-btn span,.dd-item,.m-btn,.mchip,
           </div>
           <div class="nav-group">
             <div class="nav-heading">账号</div>
-            <button type="button" class="nav-item" data-nav="faces"><span>人脸方案</span><span class="nav-tag">FACE</span></button>
+            <button type="button" class="nav-item" data-nav="faces"><span>人脸</span><span class="nav-tag">FACE</span></button>
           </div>
           <div class="nav-group">
             <div class="nav-heading">配置</div>
@@ -1515,23 +1512,17 @@ button,input,select,textarea,option,.dd-btn,.dd-btn span,.dd-item,.m-btn,.mchip,
           <p class="task-note" id="rec-note">导出会把本学期记录写到本机 data/exports/，不联网。</p>
         </div>
 
-        <!-- 人脸方案 -->
+        <!-- 人脸照片 -->
         <div class="view" id="view-faces">
-          <div class="page-head"><div><h2>人脸方案</h2><p>照片分组与人脸抽查素材管理。</p></div></div>
+          <div class="page-head"><div><h2>人脸</h2><p>添加用于刷脸抽查的人脸照片。</p></div></div>
           <section class="app-card page-card" id="acc-face">
-          <div class="set-hint" id="face-hint">方案与照片只保存在本机，跑步时使用当前方案。</div>
-          <div class="m-field"><select class="face-profile-select" id="face-profile"><option value="">暂无方案</option></select></div>
-          <div class="action-row">
-          <button class="m-btn sm gold" id="btn-face-profile-add" type="button">新建方案</button>
-          <button class="m-btn sm gold" id="btn-face-profile-rename" type="button">修改名称</button>
-          </div>
+          <div class="set-hint" id="face-hint">人脸照片只保存在本机。</div>
           <div class="fthumbs" id="fthumbs"></div>
           <input accept="image/jpeg,.jpg,.jpeg" hidden="" id="in-faces" multiple="" type="file"/>
           <div class="action-stack">
-          <button class="m-btn sm" id="btn-add-face">添加照片（可多选）</button>
-          <button class="m-btn sm danger" id="btn-face-profile-delete">删除当前方案（不删除照片文件）</button>
+          <button class="m-btn sm" id="btn-add-face">添加人脸照片（可多选）</button>
           </div>
-          <div class="set-hint">方案可按用途自定义名称，例如“默认”“夜间”。照片右上角 ✕ 仅从当前方案移除，不会删文件，也不影响其他方案。</div>
+          <div class="set-hint">跑步需要刷脸抽查时，会自动从已添加的照片中选用。</div>
           </section>
         </div>
 
@@ -1828,7 +1819,6 @@ let session=null;try{
   }
 }catch(e){}
 let faceCount=0;
-let faceActive='',faceProfiles=[];
 let schools=[];let pollTimer=null;let pollSerial=0;
 let relogged=false;
 let dtMap=null,drMap=null;
@@ -3725,53 +3715,27 @@ bindSat('btn-dr-sat','dr');bindSat('btn-dt-sat','dt');
 syncSatButtons();   // 开放地图没有卫星底图，先把按钮收起来
 function updateFaceHint(){
   const h=$('face-hint');
-  const current=faceProfiles.find(p=>p.name===faceActive);
+  if(!h)return;
   h.className='set-hint';
-  h.textContent=faceActive?('当前方案「'+faceActive+'」，共 '+(current?current.photos.length:0)+' 张照片。'):'请先新建一个人脸方案，再向方案里添加照片。';
+  h.textContent=faceCount?('已添加 '+faceCount+' 张人脸照片。'):'还没有人脸照片，请点击下方按钮添加。';
 }
 async function refreshFaceCount(){
-  try{const r=await call('face_list',{profile:faceActive});faceCount=(r&&r.photos?r.photos.length:0);}catch(e){}
+  try{const r=await call('face_list');faceCount=(r&&r.photos?r.photos.length:0);}catch(e){}
+  updateFaceHint();
 }
 async function renderFaces(){
   const box=$('fthumbs');
   let r;
-  try{r=await call('face_list',{profile:faceActive});}catch(e){box.textContent=e.message;return;}
-  faceProfiles=r.profiles||[];faceActive=r.active||'';
+  try{r=await call('face_list');}catch(e){box.textContent=e.message;return;}
   const photos=(r.photos||[]);faceCount=photos.length;
-  const sel=$('face-profile');
-  sel.innerHTML=faceProfiles.map(p=>`<option value="${esc(p.name)}"${p.name===faceActive?' selected':''}>${esc(p.name)}（${p.photos.length} 张）</option>`).join('')||'<option value="">暂无方案</option>';
   box.innerHTML=photos.map((ph,i)=>
-    `<div class="fthumb" data-n="${esc(ph.name)}"><img alt="方案照片 ${i+1}"><button class="del" data-n="${esc(ph.name)}" title="从当前方案移除">✕</button><span class="idx">${i+1}</span></div>`
-  ).join('')||'<div class="set-hint" style="grid-column:1/-1">当前方案还没有照片，请在下方添加照片。</div>';
+    `<div class="fthumb" data-n="${esc(ph.name)}"><img alt="人脸照片 ${i+1}"><span class="idx">${i+1}</span></div>`
+  ).join('')||'<div class="set-hint" style="grid-column:1/-1">还没有人脸照片，请在下方添加。</div>';
   box.querySelectorAll('.fthumb').forEach(el=>{
     call('face_get',{name:el.dataset.n}).then(r=>{el.querySelector('img').src='data:image/jpeg;base64,'+r.data_base64;}).catch(()=>{});
   });
-  box.querySelectorAll('.del').forEach(b=>b.addEventListener('click',async()=>{
-    if(!window.confirm('从当前方案移除这张照片？文件和其他方案中的照片会保留。'))return;
-    try{await call('face_profile_photo_remove',{profile:faceActive,name:b.dataset.n});}catch(e){$('face-hint').textContent=e.message;}
-    await renderFaces();updateFaceHint();
-  }));
   updateFaceHint();
 }
-$('face-profile').addEventListener('change',async()=>{
-  try{const r=await call('face_profile_select',{name:$('face-profile').value});faceActive=r.active;await renderFaces();}catch(e){$('face-hint').textContent=e.message;}
-});
-$('btn-face-profile-add').addEventListener('click',async()=>{
-  const name=window.prompt('新方案名称（例如：默认、夜间）','方案'+(faceProfiles.length+1));
-  if(!name)return;
-  try{const r=await call('face_profile_add',{name});faceActive=r.active;await renderFaces();}catch(e){$('face-hint').textContent=e.message;}
-});
-$('btn-face-profile-rename').addEventListener('click',async()=>{
-  if(!faceActive)return;
-  const name=window.prompt('修改方案名称',faceActive);
-  if(!name||name===faceActive)return;
-  try{const r=await call('face_profile_rename',{old:faceActive,new:name});faceActive=r.active;await renderFaces();}catch(e){$('face-hint').textContent=e.message;}
-});
-$('btn-face-profile-delete').addEventListener('click',async()=>{
-  if(!faceActive)return;
-  if(!window.confirm('删除方案「'+faceActive+'」？只删除方案，不删除照片文件。'))return;
-  try{const r=await call('face_profile_delete',{name:faceActive});faceActive=r.active;await renderFaces();}catch(e){$('face-hint').textContent=e.message;}
-});
 
 function updateTopbarAccount(){
   const nameEl=$('top-account-name'),subEl=$('top-account-sub'),av=$('top-avatar');
@@ -3790,7 +3754,7 @@ function updateTopbarAccount(){
 async function migrateFaces(){
   let old=[];try{old=JSON.parse(localStorage.getItem('moli_face_photos')||'[]')||[];}catch(e){}
   if(!old.length)return;
-  for(const b64 of old){try{await call('face_add',{data_base64:b64,profile:faceActive});}catch(e){}}
+  for(const b64 of old){try{await call('face_add',{data_base64:b64});}catch(e){}}
   localStorage.removeItem('moli_face_photos');localStorage.removeItem('moli_face_idx');
 }
 $('btn-add-face').addEventListener('click',()=>$('in-faces').click());
@@ -3801,7 +3765,7 @@ $('in-faces').addEventListener('change',async e=>{
   const errs=[],warns=[];
   for(const f of files){
     try{
-      const r=await call('face_add',{data_base64:await compressImage(f),profile:faceActive});
+      const r=await call('face_add',{data_base64:await compressImage(f)});
       if(r&&r.warning)warns.push(r.warning);
     }catch(err){errs.push(err.message);}
   }
@@ -3810,7 +3774,7 @@ $('in-faces').addEventListener('change',async e=>{
   if(errs.length){h.className='set-hint err';h.textContent='未通过质检（'+errs.length+' 张）：'+errs.join('；');return;}
   if(warns.length){h.className='set-hint warn';h.textContent='已保存，但'+warns[0]+'（真机会再压一次，不影响提交）。';return;}
   if(!need){h.className='set-hint warn';h.textContent='提示：当前账号跑区均不需要刷脸，照片仍会保存并在需要时携带。';}
-  else{h.className='set-hint';h.textContent='已保存 '+(files.length-errs.length)+' 张照片到「'+faceActive+'」。';}
+  else{h.className='set-hint';h.textContent='已保存 '+(files.length-errs.length)+' 张人脸照片。';}
 });
 function compressImage(file){
   return new Promise((res,rej)=>{

@@ -23,7 +23,6 @@ from pydantic import BaseModel, ConfigDict
 import track_gen
 import secure_store
 import accounts
-import face_profiles
 import track_tags
 
 
@@ -1160,7 +1159,8 @@ async def api_yun_run(req: YunRunRequest):
         face_image_path = _resolve_face_file(req.user, None, req.face_base64, None, persist=False)
         kwargs["face_image_path"] = face_image_path
     else:
-        pool = face_profiles.active_paths()
+        faces_dir = Path(__file__).resolve().parent / "data" / "faces"
+        pool = sorted(str(x) for x in faces_dir.glob("*.jpg")) if faces_dir.is_dir() else []
         if pool:
             kwargs["face_image_paths"] = pool
 

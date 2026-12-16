@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """单账号本机会话：token 与可选密码分别用 Windows DPAPI 加密。
 
-公开版只保留当前登录的个人账号。再次登录会替换旧账号，不提供账号库、
-账号切换或批量账号能力。
+公开版只保留当前登录的个人账号。再次登录会替换旧账号。
 """
 from __future__ import annotations
 
@@ -177,7 +176,7 @@ class Store:
             return None
 
     def restore(self, user: str = "", school_code: str = "") -> dict[str, Any]:
-        """按当前本地会话恢复；旧版多账号文件只保留匹配的一条。"""
+        """按当前本地会话恢复。"""
         with self._lock:
             row = self._choose(self._read_rows(), user=user, school_code=school_code)
         return self._session(row)
